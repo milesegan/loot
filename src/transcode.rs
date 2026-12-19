@@ -1,4 +1,3 @@
-use filetime::FileTime;
 use globwalk::DirEntry;
 use rayon::prelude::*;
 use std::fs;
@@ -52,11 +51,11 @@ fn target_path(dest_path: &Path, relative: &Path, format: TranscodeFormat) -> Pa
 
 fn touch_parents(path: &Path) -> Result<(), std::io::Error> {
     let mut current_path = PathBuf::new();
-    let now = FileTime::now();
+    let times = fs::FileTimes::new().set_modified(SystemTime::now());
     for component in path.components() {
         current_path.push(component);
         if let Some(parent) = current_path.parent() {
-            let _ = filetime::set_file_mtime(parent, now);
+            let _ = fs::set_times(parent, times);
         }
     }
     Ok(())
@@ -193,8 +192,8 @@ fn transcode_file(source: &Path, dest: &Path, format: TranscodeFormat) -> std::i
         _ => (),
     }
 
-    let mtime = FileTime::from_last_modification_time(&source_meta);
-    filetime::set_file_mtime(dest, mtime)?;
+    let mtime = source_meta.modified()?;
+    fs::set_times(dest, fs::FileTimes::new().set_modified(mtime))?;
     touch_parents(dest)?;
 
     return Ok(());
