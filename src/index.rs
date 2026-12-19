@@ -36,6 +36,7 @@ struct Track {
     duration: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     bitrate: Option<u32>,
+    // Kept as Option<String> to preserve empty-string values when tagged vs. omitting when untagged.
     #[serde(skip_serializing_if = "Option::is_none")]
     album: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

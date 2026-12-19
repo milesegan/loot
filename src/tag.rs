@@ -37,6 +37,7 @@ pub fn copy(src: &Path, dest: &Path, copy_cover: bool) -> Result<()> {
     for item in src_tag.items() {
         dest_tag.push(item.clone());
     }
+    // Mirror publisher into ContentGroup so players that surface grouping show the label.
     if let Some(publisher) = src_tag.get_string(ItemKey::Publisher) {
         dest_tag.insert_text(ItemKey::ContentGroup, publisher.to_string());
     }

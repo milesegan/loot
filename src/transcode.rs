@@ -151,6 +151,7 @@ fn transcode_file(source: &Path, dest: &Path, format: TranscodeFormat) -> io::Re
             .arg("0")
             .arg("-id3v2_version")
             .arg("3")
+            // Exclude stream 0:1 (embedded cover art video stream); cover.jpg is extracted separately.
             .arg("-map")
             .arg("0")
             .arg("-map")
@@ -169,6 +170,7 @@ fn transcode_file(source: &Path, dest: &Path, format: TranscodeFormat) -> io::Re
             .arg(source)
             .arg("-map_metadata")
             .arg("0")
+            // Exclude stream 0:1 (embedded cover art video stream); cover.jpg is extracted separately.
             .arg("-map")
             .arg("0")
             .arg("-map")
@@ -286,7 +288,10 @@ fn collect_cover_jobs(
         .collect()
 }
 
-/// Transcodes supported source files into a destination tree while preserving metadata.
+/// Transcodes supported source files into a destination tree atomically.
+///
+/// Skips targets whose mtime is up to date at whole-second precision, preserves source mtimes,
+/// and extracts one `cover.jpg` per album folder (skipped under `dry_run`).
 pub fn transcode(
     source_paths: &[PathBuf],
     dest_dir: &Path,

@@ -15,7 +15,11 @@ mod text;
 mod transcode;
 
 #[derive(Parser)]
-#[command(version, about, long_about = None)]
+#[command(
+    version,
+    about = "Manage, normalize, index, and transcode music libraries",
+    long_about = None
+)]
 #[command(propagate_version = true)]
 struct Cli {
     #[command(subcommand)]
@@ -26,13 +30,13 @@ struct Cli {
 enum Commands {
     /// Normalize file and directory names
     Norm(NormArgs),
-    /// Remove duplicate files from destination directory
+    /// Remove orphaned files from the destination directory
     Prune(PruneArgs),
-    /// Create a JSON index of audio files with metadata
+    /// Create or update an index.json of audio file metadata
     Index(IndexArgs),
-    /// Transcode audio files to AAC format
+    /// Transcode audio files to AAC (.m4a) without embedded cover art
     TranscodeAac(TranscodeAacArgs),
-    /// Transcode audio files to AAC format at 256kbps
+    /// Transcode audio files to 256 kbps CBR AAC (.m4a) with embedded cover art
     TranscodeAacCBR(TranscodeArgs),
     /// Transcode audio files to MP3 format
     TranscodeMp3(TranscodeArgs),
@@ -44,6 +48,7 @@ enum Commands {
 
 #[derive(Args)]
 struct NormArgs {
+    /// Preview renames without modifying files
     #[arg(short, long)]
     dry_run: bool,
     path: PathBuf,
@@ -51,6 +56,7 @@ struct NormArgs {
 
 #[derive(Args)]
 struct PruneArgs {
+    /// Preview deletions without removing files
     #[arg(short, long)]
     dry_run: bool,
     #[arg(required = true, num_args = 2..)]
@@ -59,6 +65,7 @@ struct PruneArgs {
 
 #[derive(Args)]
 struct TranscodeArgs {
+    /// Preview work without writing or deleting files
     #[arg(short, long)]
     dry_run: bool,
     #[arg(required = true, num_args = 2..)]
@@ -83,6 +90,7 @@ struct TranscodeAacArgs {
     /// True VBR quality, 0-127 (vbr mode only)
     #[arg(short, long, value_name = "0-127", value_parser = clap::value_parser!(u8).range(0..=127))]
     quality: Option<u8>,
+    /// AAC bitrate mode
     #[arg(long, value_enum, default_value = "vbr")]
     mode: AacCliBitrateMode,
 }
@@ -110,14 +118,17 @@ impl TranscodeAacArgs {
 struct TranscodeOpusArgs {
     #[command(flatten)]
     shared: TranscodeArgs,
+    /// Target Opus bitrate in kbps (defaults to native encoder bitrate)
     #[arg(short, long, value_name = "KBPS")]
     bitrate: Option<u32>,
 }
 
 #[derive(Args)]
 struct IndexArgs {
+    /// Preview what would be indexed without writing index.json
     #[arg(short, long)]
     dry_run: bool,
+    /// Rebuild the index from scratch, ignoring any existing index.json
     #[arg(short, long)]
     force: bool,
     path: PathBuf,
