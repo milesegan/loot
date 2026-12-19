@@ -1,5 +1,8 @@
-use clap::{error::ErrorKind, Args, CommandFactory, Parser, Subcommand, ValueEnum};
-use transcode::{AacBitrateMode, TranscodeFormat, DEFAULT_AAC_VBR_QUALITY};
+use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum, error::ErrorKind};
+use std::io;
+use std::path::PathBuf;
+use std::process::ExitCode;
+use transcode::{AacBitrateMode, DEFAULT_AAC_VBR_QUALITY, TranscodeFormat};
 
 mod cli;
 mod error;
@@ -43,21 +46,23 @@ enum Commands {
 struct NormArgs {
     #[arg(short, long)]
     dry_run: bool,
-    path: String,
+    path: PathBuf,
 }
 
 #[derive(Args)]
 struct PruneArgs {
     #[arg(short, long)]
     dry_run: bool,
-    paths: Vec<String>,
+    #[arg(required = true, num_args = 2..)]
+    paths: Vec<PathBuf>,
 }
 
 #[derive(Args)]
 struct TranscodeArgs {
     #[arg(short, long)]
     dry_run: bool,
-    paths: Vec<String>,
+    #[arg(required = true, num_args = 2..)]
+    paths: Vec<PathBuf>,
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq, ValueEnum)]
@@ -115,41 +120,33 @@ struct IndexArgs {
     dry_run: bool,
     #[arg(short, long)]
     force: bool,
-    path: String,
+    path: PathBuf,
 }
 
-fn run_prune(paths: &[String], dry_run: bool) {
-    if let Some((sources, dest)) = cli::split_sources_and_dest(paths) {
-        prune::prune(sources, dest, dry_run);
-    } else {
-        eprintln!("At least two paths required.");
-    }
+fn run_prune(paths: &[PathBuf], dry_run: bool) -> io::Result<()> {
+    let (sources, dest) = cli::split_sources_and_dest(paths).ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, "at least two paths required")
+    })?;
+    prune::prune(sources, dest, dry_run)
 }
 
-fn transcode(args: &TranscodeArgs, format: TranscodeFormat) {
-    if let Some((sources, dest)) = cli::split_sources_and_dest(&args.paths) {
-        prune::prune(sources, dest, args.dry_run);
-        transcode::transcode(sources, dest, args.dry_run, format)
-    } else {
-        eprintln!("At least two paths required.");
-    }
+fn run_transcode(args: &TranscodeArgs, format: TranscodeFormat) -> io::Result<()> {
+    let (sources, dest) = cli::split_sources_and_dest(&args.paths).ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, "at least two paths required")
+    })?;
+    prune::prune(sources, dest, args.dry_run)?;
+    transcode::transcode(sources, dest, args.dry_run, format)
 }
 
-fn main() {
+fn main() -> ExitCode {
     let cli = Cli::parse();
 
-    match &cli.command {
-        Commands::Norm(args) => {
-            normalize::normalize(&args.path, args.dry_run);
-        }
-        Commands::Prune(args) => {
-            run_prune(&args.paths, args.dry_run);
-        }
-        Commands::Index(args) => {
-            index::index_directory(&args.path, args.dry_run, args.force);
-        }
+    let result = match &cli.command {
+        Commands::Norm(args) => normalize::normalize(&args.path, args.dry_run),
+        Commands::Prune(args) => run_prune(&args.paths, args.dry_run),
+        Commands::Index(args) => index::index_directory(&args.path, args.dry_run, args.force),
         Commands::TranscodeAac(args) => match args.bitrate_mode() {
-            Ok(mode) => transcode(
+            Ok(mode) => run_transcode(
                 &args.shared,
                 TranscodeFormat::Aac {
                     mode,
@@ -166,28 +163,28 @@ fn main() {
                     .exit()
             }
         },
-        Commands::TranscodeAacCBR(args) => {
-            transcode(
-                args,
-                TranscodeFormat::Aac {
-                    mode: AacBitrateMode::Cbr { bitrate_kbps: 256 },
-                    embed_cover: true,
-                },
-            );
-        }
-        Commands::TranscodeMp3(args) => {
-            transcode(args, TranscodeFormat::Mp3);
-        }
-        Commands::TranscodeOpus(args) => {
-            transcode(
-                &args.shared,
-                TranscodeFormat::Opus {
-                    bitrate_kbps: args.bitrate,
-                },
-            );
-        }
-        Commands::TranscodeFlac(args) => {
-            transcode(args, TranscodeFormat::Flac);
+        Commands::TranscodeAacCBR(args) => run_transcode(
+            args,
+            TranscodeFormat::Aac {
+                mode: AacBitrateMode::Cbr { bitrate_kbps: 256 },
+                embed_cover: true,
+            },
+        ),
+        Commands::TranscodeMp3(args) => run_transcode(args, TranscodeFormat::Mp3),
+        Commands::TranscodeOpus(args) => run_transcode(
+            &args.shared,
+            TranscodeFormat::Opus {
+                bitrate_kbps: args.bitrate,
+            },
+        ),
+        Commands::TranscodeFlac(args) => run_transcode(args, TranscodeFormat::Flac),
+    };
+
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("error: {err}");
+            ExitCode::FAILURE
         }
     }
 }
@@ -216,7 +213,10 @@ mod tests {
                     args.bitrate_mode(),
                     Ok(AacBitrateMode::Cbr { bitrate_kbps: 192 })
                 );
-                assert_eq!(args.shared.paths, vec!["src".to_owned(), "dest".to_owned()]);
+                assert_eq!(
+                    args.shared.paths,
+                    vec![PathBuf::from("src"), PathBuf::from("dest")]
+                );
             }
             _ => panic!("expected transcode-aac command"),
         }
@@ -278,17 +278,19 @@ mod tests {
     #[test]
     fn transcode_aac_rejects_bitrate_out_of_range() {
         for bitrate in ["32", "321"] {
-            assert!(Cli::try_parse_from([
-                "loot",
-                "transcode-aac",
-                "--mode",
-                "cbr",
-                "-b",
-                bitrate,
-                "src",
-                "dest",
-            ])
-            .is_err());
+            assert!(
+                Cli::try_parse_from([
+                    "loot",
+                    "transcode-aac",
+                    "--mode",
+                    "cbr",
+                    "-b",
+                    bitrate,
+                    "src",
+                    "dest",
+                ])
+                .is_err()
+            );
         }
     }
 
@@ -307,7 +309,10 @@ mod tests {
         match cli.command {
             Commands::TranscodeOpus(args) => {
                 assert_eq!(args.bitrate, None);
-                assert_eq!(args.shared.paths, vec!["src".to_owned(), "dest".to_owned()]);
+                assert_eq!(
+                    args.shared.paths,
+                    vec![PathBuf::from("src"), PathBuf::from("dest")]
+                );
             }
             _ => panic!("expected transcode-opus command"),
         }
@@ -322,7 +327,10 @@ mod tests {
         match cli.command {
             Commands::TranscodeOpus(args) => {
                 assert_eq!(args.bitrate, Some(192));
-                assert_eq!(args.shared.paths, vec!["src".to_owned(), "dest".to_owned()]);
+                assert_eq!(
+                    args.shared.paths,
+                    vec![PathBuf::from("src"), PathBuf::from("dest")]
+                );
             }
             _ => panic!("expected transcode-opus command"),
         }
@@ -336,7 +344,10 @@ mod tests {
         match cli.command {
             Commands::TranscodeFlac(args) => {
                 assert!(args.dry_run);
-                assert_eq!(args.paths, vec!["src".to_owned(), "dest".to_owned()]);
+                assert_eq!(
+                    args.paths,
+                    vec![PathBuf::from("src"), PathBuf::from("dest")]
+                );
             }
             _ => panic!("expected transcode-flac command"),
         }

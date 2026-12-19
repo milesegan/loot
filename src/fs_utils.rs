@@ -1,12 +1,19 @@
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::error::Result;
 
-/// Canonicalizes a user-provided path with the consistent CLI error message.
-pub fn canonicalize_path(path: impl AsRef<Path>) -> PathBuf {
-    path.as_ref().canonicalize().expect("Invalid path.")
+/// Canonicalizes a user-provided path, returning a descriptive I/O error on failure.
+pub fn canonicalize_path(path: impl AsRef<Path>) -> io::Result<PathBuf> {
+    let path = path.as_ref();
+    path.canonicalize().map_err(|err| {
+        io::Error::new(
+            err.kind(),
+            format!("invalid path {}: {err}", path.display()),
+        )
+    })
 }
 
 /// Builds a recursive `globwalk` pattern rooted at `base` for the given extensions.
@@ -16,6 +23,35 @@ pub fn glob_pattern(base: &Path, extensions: &[&str]) -> String {
         base.to_string_lossy(),
         extensions.join(",")
     )
+}
+
+/// Returns a sibling temporary file path unique to the current process.
+pub fn temp_sibling_path(dest: &Path, extension: &str) -> PathBuf {
+    let file_name = dest
+        .file_name()
+        .map(|name| name.to_string_lossy())
+        .unwrap_or_default();
+    dest.with_file_name(format!(
+        ".{file_name}.{}.tmp.{extension}",
+        std::process::id()
+    ))
+}
+
+/// Atomically writes `contents` to `dest` via a sibling temporary file and rename.
+pub fn write_atomic(dest: &Path, contents: impl AsRef<[u8]>) -> io::Result<()> {
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = temp_sibling_path(dest, "part");
+    if let Err(err) = fs::write(&tmp, contents) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    if let Err(err) = fs::rename(&tmp, dest) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(())
 }
 
 /// Returns a displayable relative path string for `path` within `base`.

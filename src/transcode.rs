@@ -1,13 +1,17 @@
 use globwalk::DirEntry;
 use rayon::prelude::*;
+use std::collections::BTreeMap;
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::SystemTime;
 
-use crate::fs_utils::{canonicalize_path, glob_pattern, modified_time, unix_timestamp_secs};
+use crate::fs_utils::{
+    canonicalize_path, glob_pattern, modified_time, temp_sibling_path, unix_timestamp_secs,
+};
 use crate::tag;
 use indicatif::{ProgressBar, ProgressStyle};
-use std::sync::Arc;
 
 pub(crate) const SOURCE_EXTENSIONS: &[&str] = &["flac", "opus", "m4a"];
 
@@ -99,10 +103,16 @@ fn opus_encoder_args(bitrate_kbps: Option<u32>) -> Vec<String> {
     }
 }
 
-fn transcode_file(source: &Path, dest: &Path, format: TranscodeFormat) -> std::io::Result<()> {
-    fs::remove_file(dest).ok();
-    let mut tmp = PathBuf::from(dest);
-    tmp.set_extension("tmp");
+fn transcode_file(source: &Path, dest: &Path, format: TranscodeFormat) -> io::Result<()> {
+    let parent = dest.parent().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("destination has no parent directory: {}", dest.display()),
+        )
+    })?;
+    fs::create_dir_all(parent)?;
+
+    let tmp = temp_sibling_path(dest, "tmp");
     let source_meta = fs::metadata(source)?;
 
     let child = match format {
@@ -121,7 +131,7 @@ fn transcode_file(source: &Path, dest: &Path, format: TranscodeFormat) -> std::i
             for arg in opus_encoder_args(bitrate_kbps) {
                 command.arg(arg);
             }
-            command.arg("-f").arg("opus").arg(tmp.as_path()).spawn()?
+            command.arg("-f").arg("opus").arg(tmp.as_path()).spawn()
         }
         TranscodeFormat::Aac { mode, .. } => {
             let mut command = std::process::Command::new("afconvert");
@@ -129,7 +139,7 @@ fn transcode_file(source: &Path, dest: &Path, format: TranscodeFormat) -> std::i
             for arg in aac_encoder_args(mode) {
                 command.arg(arg);
             }
-            command.arg(source).arg(tmp.as_path()).spawn()?
+            command.arg(source).arg(tmp.as_path()).spawn()
         }
         TranscodeFormat::Mp3 => std::process::Command::new("ffmpeg")
             .arg("-y")
@@ -150,7 +160,7 @@ fn transcode_file(source: &Path, dest: &Path, format: TranscodeFormat) -> std::i
             .arg("-f")
             .arg("mp3")
             .arg(tmp.as_path())
-            .spawn()?,
+            .spawn(),
         TranscodeFormat::Flac => std::process::Command::new("ffmpeg")
             .arg("-y")
             .arg("-loglevel")
@@ -168,103 +178,152 @@ fn transcode_file(source: &Path, dest: &Path, format: TranscodeFormat) -> std::i
             .arg("-f")
             .arg("flac")
             .arg(tmp.as_path())
-            .spawn()?,
+            .spawn(),
     };
-    let output = child.wait_with_output()?;
+    let output = match child.and_then(|c| c.wait_with_output()) {
+        Ok(output) => output,
+        Err(err) => {
+            fs::remove_file(&tmp).ok();
+            return Err(err);
+        }
+    };
     if !output.status.success() {
         fs::remove_file(&tmp).ok();
-        return Err(std::io::Error::other(format!(
+        return Err(io::Error::other(format!(
             "encoder exited with {}",
             output.status
         )));
     }
-    fs::create_dir_all(dest.parent().unwrap())?;
-    fs::rename(tmp.as_path(), dest)?;
-    match format {
-        TranscodeFormat::Aac { embed_cover, .. } => {
-            if let Err(e) = tag::copy(source, dest, embed_cover) {
-                // Remove the untagged output so the next run retries it instead of
-                // treating its fresh mtime as up to date.
-                fs::remove_file(dest).ok();
-                return Err(std::io::Error::other(format!("copying tags: {:?}", e)));
-            }
-        }
-        _ => (),
+    if let TranscodeFormat::Aac { embed_cover, .. } = format
+        && let Err(e) = tag::copy(source, &tmp, embed_cover)
+    {
+        fs::remove_file(&tmp).ok();
+        return Err(io::Error::other(format!("copying tags: {:?}", e)));
     }
 
     let mtime = source_meta.modified()?;
-    fs::set_times(dest, fs::FileTimes::new().set_modified(mtime))?;
+    if let Err(err) = fs::set_times(&tmp, fs::FileTimes::new().set_modified(mtime)) {
+        fs::remove_file(&tmp).ok();
+        return Err(err);
+    }
+    if let Err(err) = fs::rename(&tmp, dest) {
+        fs::remove_file(&tmp).ok();
+        return Err(err);
+    }
     touch_parents(dest)?;
 
-    return Ok(());
+    Ok(())
 }
 
-fn extract_cover(source: &Path, dest: &Path) -> std::io::Result<()> {
-    fs::create_dir_all(dest.parent().unwrap())?;
-    let child = std::process::Command::new("ffmpeg")
+fn extract_cover(source: &Path, dest: &Path) -> io::Result<()> {
+    let parent = dest.parent().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("cover path has no parent directory: {}", dest.display()),
+        )
+    })?;
+    fs::create_dir_all(parent)?;
+
+    let tmp = temp_sibling_path(dest, "jpg");
+    let output = match std::process::Command::new("ffmpeg")
         .arg("-y")
         .arg("-loglevel")
         .arg("quiet")
         .arg("-i")
         .arg(source)
         .arg("-an")
-        .arg(dest)
-        .spawn()?;
-    child.wait_with_output()?;
-    return Ok(());
+        .arg(&tmp)
+        .spawn()
+        .and_then(|c| c.wait_with_output())
+    {
+        Ok(output) => output,
+        Err(err) => {
+            fs::remove_file(&tmp).ok();
+            return Err(err);
+        }
+    };
+    if !output.status.success() {
+        fs::remove_file(&tmp).ok();
+        return Err(io::Error::other(format!(
+            "cover extraction exited with {}",
+            output.status
+        )));
+    }
+    if let Err(err) = fs::rename(&tmp, dest) {
+        fs::remove_file(&tmp).ok();
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn collect_cover_jobs(
+    entries: &[(PathBuf, PathBuf, Option<SystemTime>)],
+) -> Vec<(PathBuf, Vec<PathBuf>)> {
+    let mut by_cover: BTreeMap<PathBuf, Vec<(PathBuf, SystemTime)>> = BTreeMap::new();
+    for (source, cover, source_time) in entries {
+        let Some(source_time) = *source_time else {
+            continue;
+        };
+        by_cover
+            .entry(cover.clone())
+            .or_default()
+            .push((source.clone(), source_time));
+    }
+
+    by_cover
+        .into_iter()
+        .filter_map(|(cover, mut sources)| {
+            sources.sort_by_key(|(_, time)| std::cmp::Reverse(*time));
+            let newest_time = sources.first().map(|(_, time)| *time);
+            let cover_meta = modified_time(&cover);
+            if needs_transcode(newest_time, cover_meta) {
+                let candidates = sources.into_iter().map(|(source, _)| source).collect();
+                Some((cover, candidates))
+            } else {
+                None
+            }
+        })
+        .collect()
 }
 
 /// Transcodes supported source files into a destination tree while preserving metadata.
-pub fn transcode(source_paths: &[String], dest_dir: &str, dry_run: bool, format: TranscodeFormat) {
+pub fn transcode(
+    source_paths: &[PathBuf],
+    dest_dir: &Path,
+    dry_run: bool,
+    format: TranscodeFormat,
+) -> io::Result<()> {
     let canonicals = source_paths
         .iter()
         .map(canonicalize_path)
-        .collect::<Vec<_>>();
+        .collect::<io::Result<Vec<_>>>()?;
 
     for canonical in &canonicals {
-        let canonical_string = canonical.to_str().expect("Invalid path.");
-        println!("processing {}", canonical_string);
+        println!("processing {}", canonical.display());
     }
 
-    let dest_path = Path::new(dest_dir);
     for canonical_path in canonicals {
         let pattern = glob_pattern(&canonical_path, SOURCE_EXTENSIONS);
         let mut matches = globwalk::glob(&pattern)
-            .expect("glob error")
+            .map_err(|err| io::Error::other(format!("glob error: {err}")))?
             .filter_map(Result::ok)
-            .into_iter()
             .collect::<Vec<DirEntry>>();
         matches.sort_by(|a, b| a.path().cmp(b.path()));
 
-        // Extract any missing/outdated covers and collect files that need transcoding
-        // so the progress bar reflects actual work instead of the whole source tree.
-        let jobs = matches
+        // Collect per-album cover jobs (deduplicated to avoid concurrent writes to the same
+        // cover.jpg) and files that need transcoding so the progress bar reflects actual work.
+        let scanned = matches
             .into_par_iter()
             .filter_map(|entry| {
                 let source_meta = modified_time(entry.path());
-                let relative = entry
-                    .path()
-                    .strip_prefix(&canonical_path)
-                    .expect("Not a prefix");
-                let cover = dest_path
+                let relative = entry.path().strip_prefix(&canonical_path).ok()?;
+                let cover = dest_dir
                     .join(relative)
                     .with_file_name("cover")
                     .with_extension("jpg");
-                let cover_meta = modified_time(&cover);
-                match (source_meta, cover_meta) {
-                    (Some(source_time), Some(target_time)) if source_time > target_time => {
-                        extract_cover(entry.path(), &cover).ok();
-                    }
-                    (Some(_), None) => {
-                        extract_cover(entry.path(), &cover).ok();
-                    }
-                    _ => {
-                        // nothing
-                    }
-                }
-                let target = target_path(dest_path, relative, format);
+                let target = target_path(dest_dir, relative, format);
                 let target_meta = modified_time(&target);
-                if needs_transcode(source_meta, target_meta) {
+                let transcode_job = if needs_transcode(source_meta, target_meta) {
                     Some((
                         entry.path().to_path_buf(),
                         target,
@@ -272,9 +331,33 @@ pub fn transcode(source_paths: &[String], dest_dir: &str, dry_run: bool, format:
                     ))
                 } else {
                     None
-                }
+                };
+                Some((
+                    (entry.path().to_path_buf(), cover, source_meta),
+                    transcode_job,
+                ))
             })
             .collect::<Vec<_>>();
+
+        let mut cover_candidates = Vec::with_capacity(scanned.len());
+        let mut jobs = Vec::new();
+        for (cover_candidate, transcode_job) in scanned {
+            cover_candidates.push(cover_candidate);
+            if let Some(job) = transcode_job {
+                jobs.push(job);
+            }
+        }
+
+        if !dry_run {
+            let cover_jobs = collect_cover_jobs(&cover_candidates);
+            cover_jobs.into_par_iter().for_each(|(cover, sources)| {
+                for source in sources {
+                    if extract_cover(&source, &cover).is_ok() {
+                        break;
+                    }
+                }
+            });
+        }
 
         let pb = Arc::new(ProgressBar::new(jobs.len() as u64));
         pb.set_style(
@@ -282,7 +365,7 @@ pub fn transcode(source_paths: &[String], dest_dir: &str, dry_run: bool, format:
                 .template(
                     "{spinner:.green} [{elapsed_precise}] [{bar:40.cyan/blue}] {pos}/{len} {msg}",
                 )
-                .unwrap()
+                .expect("valid progress bar template")
                 .progress_chars("█▉▊▋▌▍▎▏  "),
         );
         pb.set_message("Transcoding...");
@@ -291,15 +374,15 @@ pub fn transcode(source_paths: &[String], dest_dir: &str, dry_run: bool, format:
         jobs.into_par_iter()
             .for_each(|(source, target, file_display)| {
                 pb_clone.set_message(file_display.clone());
-                if !dry_run {
-                    if let Err(e) = transcode_file(&source, &target, format) {
-                        pb_clone.suspend(|| eprintln!("Error transcoding {}: {}", file_display, e));
-                    }
+                if !dry_run && let Err(e) = transcode_file(&source, &target, format) {
+                    pb_clone.suspend(|| eprintln!("Error transcoding {}: {}", file_display, e));
                 }
                 pb_clone.inc(1);
             });
         pb.finish_with_message("Done");
     }
+
+    Ok(())
 }
 
 #[cfg(test)]
@@ -311,8 +394,8 @@ mod tests {
 
     use super::SOURCE_EXTENSIONS;
     use super::{
-        aac_encoder_args, needs_transcode, opus_encoder_args, target_path, AacBitrateMode,
-        TranscodeFormat,
+        AacBitrateMode, TranscodeFormat, aac_encoder_args, collect_cover_jobs, needs_transcode,
+        opus_encoder_args, target_path,
     };
 
     #[test]
@@ -376,6 +459,23 @@ mod tests {
             aac_encoder_args(AacBitrateMode::Cbr { bitrate_kbps: 256 }),
             vec!["-s", "0", "-b", "256000", "-q", "127"]
         );
+    }
+
+    #[test]
+    fn collect_cover_jobs_deduplicates_per_album_and_orders_newest_first() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cover = dir.path().join("cover.jpg");
+        let older = SystemTime::UNIX_EPOCH + Duration::from_secs(100);
+        let newer = SystemTime::UNIX_EPOCH + Duration::from_secs(200);
+        let track1 = dir.path().join("01.flac");
+        let track2 = dir.path().join("02.flac");
+
+        let jobs = collect_cover_jobs(&[
+            (track1.clone(), cover.clone(), Some(older)),
+            (track2.clone(), cover.clone(), Some(newer)),
+        ]);
+
+        assert_eq!(jobs, vec![(cover, vec![track2, track1])]);
     }
 
     #[test]

@@ -1,11 +1,14 @@
-use std::path::Path;
+use std::io;
+use std::path::{Path, PathBuf};
 
 use crate::fs_utils::{canonicalize_path, glob_pattern};
 use crate::transcode::SOURCE_EXTENSIONS;
 
-fn has_source_counterpart(source_dirs: &[String], relative: &Path) -> bool {
+const PRUNE_EXTENSIONS: &[&str] = &["mp3", "opus", "m4a", "flac"];
+
+fn has_source_counterpart(source_dirs: &[PathBuf], relative: &Path) -> bool {
     source_dirs.iter().any(|source_dir| {
-        let source_path = Path::new(source_dir).join(relative);
+        let source_path = source_dir.join(relative);
         SOURCE_EXTENSIONS
             .iter()
             .any(|extension| source_path.with_extension(extension).exists())
@@ -13,26 +16,28 @@ fn has_source_counterpart(source_dirs: &[String], relative: &Path) -> bool {
 }
 
 /// Removes transcoded files from the destination when the source file no longer exists.
-pub fn prune(source_dirs: &[String], dest_dir: &str, dry_run: bool) {
-    let canonical = canonicalize_path(dest_dir);
-    let canonical_string = canonical.to_str().expect("Invalid path.");
-    println!("processing {}", canonical_string);
+pub fn prune(source_dirs: &[PathBuf], dest_dir: &Path, dry_run: bool) -> io::Result<()> {
+    let canonical = canonicalize_path(dest_dir)?;
+    println!("processing {}", canonical.display());
 
-    let pattern = glob_pattern(&canonical, &["mp3", "opus", "m4a"]);
-    globwalk::glob(&pattern)
-        .expect("glob error")
+    let pattern = glob_pattern(&canonical, PRUNE_EXTENSIONS);
+    for entry in globwalk::glob(&pattern)
+        .map_err(|err| io::Error::other(format!("glob error: {err}")))?
         .filter_map(Result::ok)
-        .into_iter()
-        .for_each(|entry| {
-            let relative = entry.path().strip_prefix(&canonical).expect("Not a prefix");
-            if has_source_counterpart(source_dirs, relative) {
-                return;
-            }
-            println!("{:?}", entry.path());
-            if !dry_run {
-                std::fs::remove_file(entry.path()).ok();
-            }
-        });
+    {
+        let Ok(relative) = entry.path().strip_prefix(&canonical) else {
+            continue;
+        };
+        if has_source_counterpart(source_dirs, relative) {
+            continue;
+        }
+        println!("{:?}", entry.path());
+        if !dry_run {
+            std::fs::remove_file(entry.path()).ok();
+        }
+    }
+
+    Ok(())
 }
 
 #[cfg(test)]
@@ -53,10 +58,7 @@ mod tests {
         fs::create_dir_all(flac_path.parent().expect("parent")).expect("mkdirs");
         fs::write(&flac_path, b"audio").expect("write");
 
-        let sources = vec![
-            source_a.path().to_string_lossy().into_owned(),
-            source_b.path().to_string_lossy().into_owned(),
-        ];
+        let sources = vec![source_a.path().to_path_buf(), source_b.path().to_path_buf()];
 
         assert!(has_source_counterpart(&sources, relative));
     }
@@ -69,7 +71,7 @@ mod tests {
         fs::create_dir_all(m4a_path.parent().expect("parent")).expect("mkdirs");
         fs::write(&m4a_path, b"audio").expect("write");
 
-        let sources = vec![source.path().to_string_lossy().into_owned()];
+        let sources = vec![source.path().to_path_buf()];
 
         assert!(has_source_counterpart(&sources, relative));
     }
@@ -77,7 +79,7 @@ mod tests {
     #[test]
     fn returns_false_when_no_source_file_exists() {
         let source = tempdir().expect("tempdir");
-        let sources = vec![source.path().to_string_lossy().into_owned()];
+        let sources = vec![source.path().to_path_buf()];
 
         assert!(!has_source_counterpart(
             &sources,

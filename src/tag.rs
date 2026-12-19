@@ -1,3 +1,4 @@
+use std::fs::OpenOptions;
 use std::path::Path;
 
 use lofty::{
@@ -14,9 +15,12 @@ pub fn read(path: &Path, read_cover: bool) -> Result<Tag> {
     let parsing_options = ParseOptions::new()
         .parsing_mode(ParsingMode::Relaxed)
         .read_cover_art(read_cover);
-    let tagged_file = Probe::open(path)?.options(parsing_options).read()?;
-    let tag = tagged_file.primary_tag().ok_or(AppError::ReadTagError)?;
-    return Ok(tag.to_owned());
+    let tagged_file = Probe::open(path)?
+        .guess_file_type()?
+        .options(parsing_options)
+        .read()?;
+    let tag = tagged_file.primary_tag().ok_or(AppError::ReadTag)?;
+    Ok(tag.to_owned())
 }
 
 /// Copies supported tag fields from `src` into an already-created destination file.
@@ -24,12 +28,12 @@ pub fn copy(src: &Path, dest: &Path, copy_cover: bool) -> Result<()> {
     let src_tag = match read(src, copy_cover) {
         Ok(tag) => tag,
         // An untagged source has nothing to copy.
-        Err(AppError::ReadTagError) => return Ok(()),
+        Err(AppError::ReadTag) => return Ok(()),
         Err(e) => return Err(e),
     };
 
-    let mut dest_file = Probe::open(&dest)?.read()?;
-    let dest_tag = dest_file.primary_tag_mut().ok_or(AppError::WriteTagError)?;
+    let mut dest_file = Probe::open(dest)?.guess_file_type()?.read()?;
+    let dest_tag = dest_file.primary_tag_mut().ok_or(AppError::WriteTag)?;
     for item in src_tag.items() {
         dest_tag.push(item.clone());
     }
@@ -42,15 +46,14 @@ pub fn copy(src: &Path, dest: &Path, copy_cover: bool) -> Result<()> {
     if let Some(work) = src_tag.get_string(ItemKey::Work) {
         dest_tag.insert_text(ItemKey::Work, work.to_string());
     }
-    if copy_cover {
-        if let Some(picture) = src_tag.pictures().first() {
-            dest_tag.set_picture(0, picture.clone());
-        }
+    if copy_cover && let Some(picture) = src_tag.pictures().first() {
+        dest_tag.set_picture(0, picture.clone());
     }
-    match dest_tag.save_to_path(dest, WriteOptions::new()) {
+    let mut output = OpenOptions::new().read(true).write(true).open(dest)?;
+    match dest_tag.save_to(&mut output, WriteOptions::new()) {
         Err(e) => {
-            println!("{:?}", e);
-            Err(AppError::WriteTagError)
+            eprintln!("{:?}", e);
+            Err(AppError::WriteTag)
         }
         Ok(o) => Ok(o),
     }

@@ -1,5 +1,6 @@
 use lofty::tag::{Accessor, ItemKey};
 use rayon::prelude::*;
+use std::io;
 use std::path::Path;
 
 use crate::error::{AppError, Result};
@@ -13,7 +14,7 @@ fn process_file(base: &Path, path: &Path, dry_run: bool) -> Result<()> {
     let extension = path
         .extension()
         .and_then(|e| e.to_str())
-        .ok_or(AppError::PathError)?;
+        .ok_or(AppError::Path)?;
 
     let is_compilation = tag
         .get_string(ItemKey::FlagCompilation)
@@ -41,7 +42,7 @@ fn process_file(base: &Path, path: &Path, dry_run: bool) -> Result<()> {
         "{}{:0>2}_{}.{}",
         disc_prefix,
         tag.track().unwrap_or(1),
-        tidy_string(&tag.title().as_deref().unwrap_or("")),
+        tidy_string(tag.title().as_deref().unwrap_or("")),
         extension
     ));
 
@@ -53,28 +54,29 @@ fn process_file(base: &Path, path: &Path, dry_run: bool) -> Result<()> {
         );
         if !dry_run {
             std::fs::create_dir_all(&nice_dir)?;
-            std::fs::rename(&path, &nice_path)?;
+            std::fs::rename(path, &nice_path)?;
         }
     }
 
-    return Ok(());
+    Ok(())
 }
 
 /// Renames supported audio files into a normalized artist/album/track layout.
-pub fn normalize(path: &str, dry_run: bool) {
-    let canonical = canonicalize_path(path);
-    println!("processing {}", canonical.to_string_lossy());
+pub fn normalize(path: &Path, dry_run: bool) -> io::Result<()> {
+    let canonical = canonicalize_path(path)?;
+    println!("processing {}", canonical.display());
 
     let pattern = glob_pattern(&canonical, &["flac", "opus", "m4a", "mp3"]);
     globwalk::glob(pattern)
-        .expect("Glob error.")
-        .filter_map(|e| e.ok())
-        .into_iter()
+        .map_err(|err| io::Error::other(format!("glob error: {err}")))?
+        .filter_map(std::result::Result::ok)
         .par_bridge()
         .for_each(
             |entry| match process_file(&canonical, entry.path(), dry_run) {
                 Ok(_) => (),
                 Err(_) => eprintln!("Error reading tag: {}", entry.path().to_string_lossy()),
             },
-        )
+        );
+
+    Ok(())
 }

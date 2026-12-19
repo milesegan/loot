@@ -1,70 +1,112 @@
 use colored::*;
-use globwalk::GlobWalkerBuilder;
-use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
+use indicatif::{ProgressBar, ProgressStyle};
 use lofty::prelude::*;
 use lofty::read_from_path;
 use lofty::tag::{Accessor, ItemKey};
 use rayon::prelude::*;
-use serde_json::{json, Map, Value};
-use std::collections::{HashMap, HashSet};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
-use std::path::Path;
-use std::sync::{Arc, Mutex};
-use std::time::SystemTime;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, SystemTime};
 
-use crate::fs_utils::{relative_path_string, unix_timestamp_secs};
+use crate::fs_utils::{
+    canonicalize_path, glob_pattern, relative_path_string, unix_timestamp_secs, write_atomic,
+};
 
-fn configure_thread_pool() {
-    // Configure rayon to use more threads for better parallelism
-    // This is especially helpful for I/O bound operations
-    let num_threads = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4)
-        .max(4); // Ensure minimum of 4 threads
+const AUDIO_EXTENSIONS: &[&str] = &[
+    "mp3", "flac", "wav", "m4a", "aac", "ogg", "opus", "wv", "ape",
+];
 
-    rayon::ThreadPoolBuilder::new()
-        .num_threads(num_threads)
-        .build_global()
-        .unwrap_or_else(|_| {
-            // ThreadPool already initialized, that's fine
-        });
+const INDEX_VERSION: u32 = 1;
+
+#[derive(Debug, Default, Deserialize, Serialize, Eq, PartialEq)]
+#[serde(rename_all = "camelCase")]
+struct Track {
+    #[serde(default)]
+    compilation: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mtime: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    size: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    duration: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bitrate: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    album: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    artist: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    album_artist: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    composer: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    genre: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    year: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    track_number: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    track_number_total: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    disk_number: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    disk_number_total: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    performer: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    work: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    grouping: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    label: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct IndexFile<'a> {
+    version: u32,
+    tracks: &'a BTreeMap<String, Track>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawIndexFile {
+    tracks: BTreeMap<String, Value>,
 }
 
 /// Scans a music directory and writes or previews an `index.json` metadata file.
-pub fn index_directory(directory: &str, dry_run: bool, force: bool) {
-    // Configure thread pool for optimal performance
-    configure_thread_pool();
-    let dir_path = Path::new(directory);
-
+pub fn index_directory(dir_path: &Path, dry_run: bool, force: bool) -> io::Result<()> {
     if !dir_path.exists() {
-        eprintln!(
-            "{} Directory does not exist: {}",
-            "✗".red().bold(),
-            directory
-        );
-        return;
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("directory does not exist: {}", dir_path.display()),
+        ));
     }
 
     if !dir_path.is_dir() {
-        eprintln!(
-            "{} Path is not a directory: {}",
-            "✗".red().bold(),
-            directory
-        );
-        return;
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("path is not a directory: {}", dir_path.display()),
+        ));
     }
+
+    let dir_path = canonicalize_path(dir_path)?;
+    let dir_path = dir_path.as_path();
 
     println!(
         "{} {}",
         "🎵".bright_blue(),
-        format!("Scanning directory: {}", directory)
+        format!("Scanning directory: {}", dir_path.display())
             .bright_white()
             .bold()
     );
 
     let index_path = dir_path.join("index.json");
-
-    // Load existing index if it exists
     let mut existing_tracks = load_existing_index(&index_path);
     println!(
         "{} Loaded existing index with {} tracks",
@@ -72,49 +114,31 @@ pub fn index_directory(directory: &str, dry_run: bool, force: bool) {
         existing_tracks.len().to_string().bright_yellow().bold()
     );
 
-    // Find all current audio files in parallel
-    let audio_extensions = [
-        "*.mp3", "*.flac", "*.wav", "*.m4a", "*.aac", "*.ogg", "*.opus", "*.wv", "*.ape",
-    ];
-
-    // Create a progress bar for file discovery
     let discovery_pb = ProgressBar::new_spinner();
     discovery_pb.set_style(
         ProgressStyle::default_spinner()
             .template("{spinner:.cyan} {msg}")
-            .unwrap(),
+            .expect("valid spinner template"),
     );
     discovery_pb.set_message("🔍 Discovering audio files...");
-    discovery_pb.enable_steady_tick(std::time::Duration::from_millis(80));
+    discovery_pb.enable_steady_tick(Duration::from_millis(80));
 
-    // Parallelize file discovery across extensions
-    let current_files: HashMap<String, (std::path::PathBuf, SystemTime)> = audio_extensions
-        .par_iter()
-        .map(|ext| {
-            let walker = GlobWalkerBuilder::new(directory, ext)
-                .follow_links(false)
-                .build()
-                .unwrap();
-
-            let mut files = Vec::new();
-            for entry in walker.flatten() {
-                let file_path = entry.path();
-                let relative_path = relative_path_string(dir_path, file_path).unwrap();
-                files.push((relative_path, file_path.to_path_buf()));
-            }
-            files
+    let pattern = glob_pattern(dir_path, AUDIO_EXTENSIONS);
+    let discovered: Vec<(String, PathBuf)> = globwalk::glob(&pattern)
+        .map_err(|err| io::Error::other(format!("glob error: {err}")))?
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let file_path = entry.path();
+            let relative_path = relative_path_string(dir_path, file_path).ok()?;
+            Some((relative_path, file_path.to_path_buf()))
         })
-        .flatten()
-        .collect::<Vec<_>>()
-        .par_iter()
+        .collect();
+
+    let current_files: BTreeMap<String, (PathBuf, SystemTime)> = discovered
+        .into_par_iter()
         .filter_map(|(relative_path, file_path)| {
-            // Parallelize metadata collection
-            if let Ok(metadata) = fs::metadata(file_path) {
-                if let Ok(modified) = metadata.modified() {
-                    return Some((relative_path.clone(), (file_path.clone(), modified)));
-                }
-            }
-            None
+            let modified = fs::metadata(&file_path).ok()?.modified().ok()?;
+            Some((relative_path, (file_path, modified)))
         })
         .collect();
 
@@ -137,15 +161,13 @@ pub fn index_directory(directory: &str, dry_run: bool, force: bool) {
             existing_tracks.clear();
         }
     } else {
-        // Identify files to process
         let (files_to_process, files_to_remove) = if force {
-            // Force mode: process all files and clear existing index
             println!(
                 "{} Force mode: regenerating entire index",
                 "⚡".bright_yellow().bold()
             );
             existing_tracks.clear();
-            (current_files.clone(), HashSet::new())
+            (current_files, HashSet::new())
         } else {
             identify_changes(&existing_tracks, &current_files)
         };
@@ -161,94 +183,67 @@ pub fn index_directory(directory: &str, dry_run: bool, force: bool) {
             files_to_remove.len().to_string().bright_yellow().bold()
         );
 
-        // Remove files that no longer exist
         for file_to_remove in &files_to_remove {
             existing_tracks.remove(file_to_remove);
             println!("{} Removed: {}", "🗑️".red(), file_to_remove.dimmed());
         }
 
-        // Process only changed/new files
         if !files_to_process.is_empty() {
-            // Create multi-progress for parallel processing
-            let multi_progress = Arc::new(MultiProgress::new());
-            let main_pb = multi_progress.add(ProgressBar::new(files_to_process.len() as u64));
-            main_pb.set_style(
+            let total = files_to_process.len();
+            let pb = ProgressBar::new(total as u64);
+            pb.set_style(
                 ProgressStyle::default_bar()
-                    .template("{spinner:.green} [{elapsed_precise}] [{bar:40.cyan/blue}] {pos}/{len} {msg}")
-                    .unwrap()
-                    .progress_chars("█▉▊▋▌▍▎▏  ")
+                    .template(
+                        "{spinner:.green} [{elapsed_precise}] [{bar:40.cyan/blue}] {pos}/{len} {msg}",
+                    )
+                    .expect("valid progress bar template")
+                    .progress_chars("█▉▊▋▌▍▎▏  "),
             );
-            main_pb.set_message("🎵 Processing audio files...");
+            pb.set_message("🎵 Processing audio files...");
 
-            // Use Arc<Mutex<>> to reduce progress bar contention
-            let pb_clone = Arc::new(Mutex::new(main_pb.clone()));
-            let processed_count = Arc::new(Mutex::new(0usize));
-
-            let new_tracks: HashMap<String, Value> = files_to_process
+            let processed_count = AtomicUsize::new(0);
+            let new_tracks: BTreeMap<String, Track> = files_to_process
                 .par_iter()
                 .filter_map(|(relative_path, (file_path, _))| {
-                    let result = match extract_metadata(file_path) {
+                    let result = extract_metadata(file_path);
+                    let count = processed_count.fetch_add(1, Ordering::Relaxed) + 1;
+                    let file_name = relative_path.rsplit('/').next().unwrap_or(relative_path);
+
+                    match result {
                         Ok(metadata) => {
-                            // Update progress less frequently to reduce contention
-                            let mut count = processed_count.lock().unwrap();
-                            *count += 1;
-                            if *count % 10 == 0 || *count == files_to_process.len() {
-                                if let Ok(pb) = pb_clone.lock() {
-                                    pb.set_message(format!(
-                                        "✓ {}",
-                                        relative_path
-                                            .split('/')
-                                            .last()
-                                            .unwrap_or(relative_path)
-                                            .bright_green()
-                                    ));
-                                    pb.set_position(*count as u64);
-                                }
+                            if count.is_multiple_of(10) || count == total {
+                                pb.set_message(format!("✓ {}", file_name.bright_green()));
+                                pb.set_position(count as u64);
                             }
                             Some((relative_path.clone(), metadata))
                         }
                         Err(e) => {
-                            // Update progress for errors
-                            let mut count = processed_count.lock().unwrap();
-                            *count += 1;
-                            if let Ok(pb) = pb_clone.lock() {
-                                pb.set_message(format!(
-                                    "✗ {} - {}",
-                                    relative_path
-                                        .split('/')
-                                        .last()
-                                        .unwrap_or(relative_path)
-                                        .bright_red(),
-                                    e.to_string().red()
-                                ));
-                                pb.set_position(*count as u64);
-                            }
+                            pb.set_message(format!(
+                                "✗ {} - {}",
+                                file_name.bright_red(),
+                                e.to_string().red()
+                            ));
+                            pb.set_position(count as u64);
                             None
                         }
-                    };
-                    // Remove artificial delay that was limiting throughput
-                    result
+                    }
                 })
                 .collect();
 
-            main_pb.finish_with_message(format!(
+            pb.finish_with_message(format!(
                 "{} Processed {} files successfully",
                 "🎉".bright_green(),
                 new_tracks.len().to_string().bright_yellow().bold()
             ));
 
-            // Update the existing tracks with new data
-            for (path, metadata) in new_tracks {
-                existing_tracks.insert(path, metadata);
-            }
+            existing_tracks.extend(new_tracks);
         }
     }
 
-    // Create the index structure
-    let index = json!({
-        "version": 1,
-        "tracks": existing_tracks
-    });
+    let index = IndexFile {
+        version: INDEX_VERSION,
+        tracks: &existing_tracks,
+    };
 
     if dry_run {
         println!(
@@ -263,210 +258,129 @@ pub fn index_directory(directory: &str, dry_run: bool, force: bool) {
             existing_tracks.len().to_string().bright_yellow().bold()
         );
     } else {
-        match serde_json::to_string_pretty(&index) {
-            Ok(json_string) => match fs::write(&index_path, json_string) {
-                Ok(_) => println!(
-                    "{} Index written to: {} ({} tracks)",
-                    "💾".bright_green(),
-                    index_path.display().to_string().bright_white(),
-                    existing_tracks.len().to_string().bright_yellow().bold()
-                ),
-                Err(e) => eprintln!("{} Error writing index file: {}", "✗".red().bold(), e),
-            },
-            Err(e) => eprintln!(
-                "{} Error serializing index to JSON: {}",
-                "✗".red().bold(),
-                e
-            ),
-        }
+        let json_string = serde_json::to_string_pretty(&index)
+            .map_err(|err| io::Error::other(format!("serializing index JSON: {err}")))?;
+        write_atomic(&index_path, json_string)?;
+        println!(
+            "{} Index written to: {} ({} tracks)",
+            "💾".bright_green(),
+            index_path.display().to_string().bright_white(),
+            existing_tracks.len().to_string().bright_yellow().bold()
+        );
     }
+
+    Ok(())
 }
 
-fn load_existing_index(index_path: &Path) -> HashMap<String, Value> {
+fn load_existing_index(index_path: &Path) -> BTreeMap<String, Track> {
     if !index_path.exists() {
-        return HashMap::new();
+        return BTreeMap::new();
     }
 
-    match fs::read_to_string(index_path) {
-        Ok(content) => match serde_json::from_str::<Value>(&content) {
-            Ok(index) => {
-                if let Some(tracks) = index.get("tracks") {
-                    if let Some(tracks_obj) = tracks.as_object() {
-                        return tracks_obj
-                            .iter()
-                            .map(|(k, v)| (k.clone(), v.clone()))
-                            .collect();
-                    }
-                }
-            }
-            Err(e) => {
-                eprintln!("{} Error parsing existing index: {}", "✗".red().bold(), e);
-            }
-        },
+    let content = match fs::read_to_string(index_path) {
+        Ok(content) => content,
         Err(e) => {
             eprintln!("{} Error reading existing index: {}", "✗".red().bold(), e);
+            return BTreeMap::new();
         }
-    }
+    };
 
-    HashMap::new()
+    let raw: RawIndexFile = match serde_json::from_str(&content) {
+        Ok(raw) => raw,
+        Err(e) => {
+            eprintln!("{} Error parsing existing index: {}", "✗".red().bold(), e);
+            return BTreeMap::new();
+        }
+    };
+
+    raw.tracks
+        .into_iter()
+        .filter_map(|(path, value)| {
+            let track: Track = serde_json::from_value(value).ok()?;
+            Some((path, track))
+        })
+        .collect()
 }
 
 fn identify_changes(
-    existing_tracks: &HashMap<String, Value>,
-    current_files: &HashMap<String, (std::path::PathBuf, SystemTime)>,
-) -> (
-    HashMap<String, (std::path::PathBuf, SystemTime)>,
-    HashSet<String>,
-) {
-    let mut files_to_process = HashMap::new();
-    let mut files_to_remove = HashSet::new();
+    existing_tracks: &BTreeMap<String, Track>,
+    current_files: &BTreeMap<String, (PathBuf, SystemTime)>,
+) -> (BTreeMap<String, (PathBuf, SystemTime)>, HashSet<String>) {
+    let files_to_remove = existing_tracks
+        .keys()
+        .filter(|path| !current_files.contains_key(*path))
+        .cloned()
+        .collect();
 
-    // Find files that need to be removed (exist in index but not on disk)
-    for existing_path in existing_tracks.keys() {
-        if !current_files.contains_key(existing_path) {
-            files_to_remove.insert(existing_path.clone());
-        }
-    }
-
-    // Find files that need to be processed (new files or modified files)
-    for (path, (file_path, current_mtime)) in current_files {
-        let needs_processing = if let Some(existing_metadata) = existing_tracks.get(path) {
-            // File exists in index, check if it's been modified
-            if let Some(stored_mtime) = existing_metadata.get("mtime") {
-                if let Some(stored_timestamp) = stored_mtime.as_u64() {
-                    let current_timestamp = unix_timestamp_secs(*current_mtime);
-                    current_timestamp != stored_timestamp
-                } else {
-                    true // Invalid stored timestamp, reprocess
-                }
-            } else {
-                true // No stored timestamp, reprocess
-            }
-        } else {
-            true // New file
-        };
-
-        if needs_processing {
-            files_to_process.insert(path.clone(), (file_path.clone(), *current_mtime));
-        }
-    }
+    let files_to_process = current_files
+        .iter()
+        .filter(
+            |(path, (_, current_mtime))| match existing_tracks.get(*path) {
+                Some(existing) => match existing.mtime {
+                    Some(stored_timestamp) => {
+                        unix_timestamp_secs(*current_mtime) != stored_timestamp
+                    }
+                    None => true,
+                },
+                None => true,
+            },
+        )
+        .map(|(path, (file_path, mtime))| (path.clone(), (file_path.clone(), *mtime)))
+        .collect();
 
     (files_to_process, files_to_remove)
 }
 
-fn extract_metadata(file_path: &Path) -> Result<Value, Box<dyn std::error::Error>> {
+fn extract_metadata(file_path: &Path) -> Result<Track, Box<dyn std::error::Error>> {
     let tagged_file = read_from_path(file_path)?;
-    let tag = tagged_file.primary_tag();
     let properties = tagged_file.properties();
 
-    let mut metadata = Map::new();
-    metadata.insert("compilation".to_string(), json!(false));
+    let mut track = Track::default();
 
-    // Add required fields that match Track type
-
-    // Get file metadata for mtime and size
     if let Ok(file_metadata) = fs::metadata(file_path) {
         if let Ok(modified) = file_metadata.modified() {
-            let timestamp = unix_timestamp_secs(modified);
-            metadata.insert("mtime".to_string(), json!(timestamp));
+            track.mtime = Some(unix_timestamp_secs(modified));
         }
-        metadata.insert("size".to_string(), json!(file_metadata.len()));
+        track.size = Some(file_metadata.len());
     }
 
-    // Duration in seconds (matching Track.duration field)
-    if properties.duration().as_secs() > 0 {
-        metadata.insert(
-            "duration".to_string(),
-            json!(properties.duration().as_secs()),
-        );
+    let duration_secs = properties.duration().as_secs();
+    if duration_secs > 0 {
+        track.duration = Some(duration_secs);
     }
+    track.bitrate = properties.overall_bitrate();
 
-    // Bitrate
-    if let Some(bitrate) = properties.overall_bitrate() {
-        metadata.insert("bitrate".to_string(), json!(bitrate));
-    }
-
-    // Tag metadata - only add fields that have values
-    if let Some(tag) = tag {
+    if let Some(tag) = tagged_file.primary_tag() {
         if let Some(compilation_flag) = tag.get_string(ItemKey::FlagCompilation) {
             let normalized = compilation_flag.trim();
-            let is_compilation = normalized == "1"
+            track.compilation = normalized == "1"
                 || normalized.eq_ignore_ascii_case("true")
                 || normalized.eq_ignore_ascii_case("yes");
-            metadata.insert("compilation".to_string(), json!(is_compilation));
         }
 
-        // Required fields (album, artist) - add empty strings if missing
-        let album = tag.album().map(|s| s.to_string()).unwrap_or_default();
-        let artist = tag.artist().map(|s| s.to_string()).unwrap_or_default();
-
-        metadata.insert("album".to_string(), json!(album));
-        metadata.insert("artist".to_string(), json!(artist));
-
-        // Optional fields - only add if present
-        if let Some(title) = tag.title() {
-            metadata.insert("title".to_string(), json!(title.to_string()));
-        }
-
-        if let Some(album_artist) = tag.get_string(ItemKey::AlbumArtist) {
-            metadata.insert("albumArtist".to_string(), json!(album_artist));
-        }
-
-        if let Some(composer) = tag.get_string(ItemKey::Composer) {
-            metadata.insert("composer".to_string(), json!(composer));
-        }
-
-        if let Some(genre) = tag.genre() {
-            metadata.insert("genre".to_string(), json!(genre.to_string()));
-        }
-
-        if let Some(date) = tag.date() {
-            metadata.insert("year".to_string(), json!(date.year));
-        }
-
-        if let Some(track) = tag.track() {
-            metadata.insert("trackNumber".to_string(), json!(track));
-        }
-
-        if let Some(track_total) = tag.track_total() {
-            metadata.insert("trackNumberTotal".to_string(), json!(track_total));
-        }
-
-        if let Some(disc) = tag.disk() {
-            metadata.insert("diskNumber".to_string(), json!(disc));
-        }
-
-        if let Some(disc_total) = tag.disk_total() {
-            metadata.insert("diskNumberTotal".to_string(), json!(disc_total));
-        }
-
-        // Additional fields that might be available - using ItemKey for fields not in standard API
-        if let Some(performer) = tag.get_string(ItemKey::Performer) {
-            metadata.insert("performer".to_string(), json!(performer));
-        }
-
-        if let Some(work) = tag.get_string(ItemKey::Work) {
-            metadata.insert("work".to_string(), json!(work));
-        }
-
-        if let Some(grouping) = tag.get_string(ItemKey::ContentGroup) {
-            metadata.insert("grouping".to_string(), json!(grouping));
-        }
-
-        if let Some(label) = tag.get_string(ItemKey::Label) {
-            metadata.insert("label".to_string(), json!(label));
-        }
-
-        // Rating would typically need to be stored/managed by the application
-        // as it's not commonly stored in audio file tags
+        track.album = Some(tag.album().map(|s| s.to_string()).unwrap_or_default());
+        track.artist = Some(tag.artist().map(|s| s.to_string()).unwrap_or_default());
+        track.title = tag.title().map(|s| s.to_string());
+        track.album_artist = tag.get_string(ItemKey::AlbumArtist).map(str::to_owned);
+        track.composer = tag.get_string(ItemKey::Composer).map(str::to_owned);
+        track.genre = tag.genre().map(|s| s.to_string());
+        track.year = tag.date().map(|d| d.year);
+        track.track_number = tag.track();
+        track.track_number_total = tag.track_total();
+        track.disk_number = tag.disk();
+        track.disk_number_total = tag.disk_total();
+        track.performer = tag.get_string(ItemKey::Performer).map(str::to_owned);
+        track.work = tag.get_string(ItemKey::Work).map(str::to_owned);
+        track.grouping = tag.get_string(ItemKey::ContentGroup).map(str::to_owned);
+        track.label = tag.get_string(ItemKey::Label).map(str::to_owned);
     }
 
-    Ok(Value::Object(metadata))
+    Ok(track)
 }
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
+    use std::collections::BTreeMap;
     use std::fs;
     use std::path::PathBuf;
     use std::time::{Duration, SystemTime};
@@ -474,7 +388,7 @@ mod tests {
     use serde_json::json;
     use tempfile::tempdir;
 
-    use super::{identify_changes, load_existing_index};
+    use super::{Track, identify_changes, load_existing_index};
 
     #[test]
     fn load_existing_index_returns_empty_for_missing_file() {
@@ -486,7 +400,7 @@ mod tests {
     }
 
     #[test]
-    fn load_existing_index_reads_tracks_object() {
+    fn load_existing_index_reads_tracks_and_skips_invalid_entries() {
         let dir = tempdir().expect("tempdir");
         let index_path = dir.path().join("index.json");
         fs::write(
@@ -494,7 +408,8 @@ mod tests {
             serde_json::to_string(&json!({
                 "version": 1,
                 "tracks": {
-                    "Artist/Album/track.flac": { "album": "Album" }
+                    "Artist/Album/track.flac": { "album": "Album", "mtime": 42 },
+                    "Artist/Album/bad.flac": { "mtime": "bad-data" }
                 }
             }))
             .expect("json"),
@@ -506,28 +421,41 @@ mod tests {
         assert_eq!(tracks.len(), 1);
         assert_eq!(
             tracks.get("Artist/Album/track.flac"),
-            Some(&json!({ "album": "Album" }))
+            Some(&Track {
+                album: Some("Album".to_owned()),
+                mtime: Some(42),
+                ..Track::default()
+            })
         );
     }
 
     #[test]
     fn identify_changes_detects_removed_new_and_modified_files() {
-        let existing_tracks = HashMap::from([
+        let existing_tracks = BTreeMap::from([
             (
                 "Artist/Album/stale.flac".to_owned(),
-                json!({ "mtime": 10_u64 }),
+                Track {
+                    mtime: Some(10),
+                    ..Track::default()
+                },
             ),
             (
                 "Artist/Album/updated.flac".to_owned(),
-                json!({ "mtime": 10_u64 }),
+                Track {
+                    mtime: Some(10),
+                    ..Track::default()
+                },
             ),
             (
                 "Artist/Album/unchanged.flac".to_owned(),
-                json!({ "mtime": 20_u64 }),
+                Track {
+                    mtime: Some(20),
+                    ..Track::default()
+                },
             ),
         ]);
 
-        let current_files = HashMap::from([
+        let current_files = BTreeMap::from([
             (
                 "Artist/Album/updated.flac".to_owned(),
                 (
@@ -563,12 +491,10 @@ mod tests {
     }
 
     #[test]
-    fn identify_changes_reprocesses_invalid_stored_mtime() {
-        let existing_tracks = HashMap::from([(
-            "Artist/Album/track.flac".to_owned(),
-            json!({ "mtime": "bad-data" }),
-        )]);
-        let current_files = HashMap::from([(
+    fn identify_changes_reprocesses_missing_mtime() {
+        let existing_tracks =
+            BTreeMap::from([("Artist/Album/track.flac".to_owned(), Track::default())]);
+        let current_files = BTreeMap::from([(
             "Artist/Album/track.flac".to_owned(),
             (
                 PathBuf::from("/tmp/track.flac"),

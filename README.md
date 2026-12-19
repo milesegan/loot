@@ -1,7 +1,6 @@
 # Loot
 
-This is a simple tool to help manage libraries of music files. It needs a working ffmpeg installation to do
-most of its work.
+This is a simple tool to help manage libraries of music files. It needs a working `ffmpeg` installation for MP3, Opus, FLAC, and cover art extraction, and macOS `afconvert` for AAC transcoding.
 
 ## Subcommands
 
@@ -28,7 +27,7 @@ loot norm ~/Music/Library
 
 ### prune
 
-Remove duplicate files from a destination directory if the original exists in one of the source directories (by matching relative path, but with `.flac` extension in the source).
+Remove duplicate files (`.mp3`, `.opus`, `.m4a`, `.flac`) from a destination directory if no matching source exists in any source directory (by matching relative path with `.flac`, `.opus`, or `.m4a` extension in the source).
 
 **Usage:**
 
@@ -96,6 +95,24 @@ loot transcode-aac ~/Music/Originals ~/Music/AAC
 loot transcode-aac --quality 91 ~/Music/Originals ~/Music/AAC
 loot transcode-aac --mode cbr --bitrate 256 ~/Music/Originals ~/Music/AAC
 ```
+
+`transcode-aac` extracts `cover.jpg` into each album folder and does not embed cover art in individual `.m4a` files.
+
+---
+
+### transcode-aac-cbr
+
+Transcode audio files to 256 kbps CBR AAC format (`.m4a`) with embedded cover art (in addition to `cover.jpg`).
+
+**Usage:**
+
+```
+loot transcode-aac-cbr [--dry-run] <source1> <source2> ... <destination>
+```
+
+- `--dry-run`, `-d`: Show what would be transcoded, but do not write files.
+- `<source1> <source2> ...`: One or more source directories (must be at least one).
+- `<destination>`: Destination directory for transcoded files.
 
 ---
 
