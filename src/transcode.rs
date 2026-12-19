@@ -3,9 +3,9 @@ use globwalk::DirEntry;
 use rayon::prelude::*;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
-use crate::fs_utils::{canonicalize_path, glob_pattern, modified_time};
+use crate::fs_utils::{canonicalize_path, glob_pattern, modified_time, unix_timestamp_secs};
 use crate::tag;
 use indicatif::{ProgressBar, ProgressStyle};
 use std::sync::Arc;
@@ -62,10 +62,12 @@ fn touch_parents(path: &Path) -> Result<(), std::io::Error> {
     Ok(())
 }
 
-fn round_time(time: SystemTime) -> u128 {
-    time.duration_since(SystemTime::UNIX_EPOCH)
-        .unwrap_or(Duration::from_secs(0))
-        .as_millis()
+fn needs_transcode(source_time: Option<SystemTime>, target_time: Option<SystemTime>) -> bool {
+    match (source_time, target_time) {
+        (Some(source), Some(target)) => unix_timestamp_secs(source) > unix_timestamp_secs(target),
+        (Some(_), None) => true,
+        _ => false,
+    }
 }
 
 fn aac_encoder_args(mode: AacBitrateMode) -> Vec<String> {
@@ -235,10 +237,47 @@ pub fn transcode(source_paths: &[String], dest_dir: &str, dry_run: bool, format:
             .collect::<Vec<DirEntry>>();
         matches.sort_by(|a, b| a.path().cmp(b.path()));
 
-        // Collect all files to process
-        let files_to_process = matches;
-        let total = files_to_process.len() as u64;
-        let pb = Arc::new(ProgressBar::new(total));
+        // Extract any missing/outdated covers and collect files that need transcoding
+        // so the progress bar reflects actual work instead of the whole source tree.
+        let jobs = matches
+            .into_par_iter()
+            .filter_map(|entry| {
+                let source_meta = modified_time(entry.path());
+                let relative = entry
+                    .path()
+                    .strip_prefix(&canonical_path)
+                    .expect("Not a prefix");
+                let cover = dest_path
+                    .join(relative)
+                    .with_file_name("cover")
+                    .with_extension("jpg");
+                let cover_meta = modified_time(&cover);
+                match (source_meta, cover_meta) {
+                    (Some(source_time), Some(target_time)) if source_time > target_time => {
+                        extract_cover(entry.path(), &cover).ok();
+                    }
+                    (Some(_), None) => {
+                        extract_cover(entry.path(), &cover).ok();
+                    }
+                    _ => {
+                        // nothing
+                    }
+                }
+                let target = target_path(dest_path, relative, format);
+                let target_meta = modified_time(&target);
+                if needs_transcode(source_meta, target_meta) {
+                    Some((
+                        entry.path().to_path_buf(),
+                        target,
+                        relative.to_string_lossy().into_owned(),
+                    ))
+                } else {
+                    None
+                }
+            })
+            .collect::<Vec<_>>();
+
+        let pb = Arc::new(ProgressBar::new(jobs.len() as u64));
         pb.set_style(
             ProgressStyle::default_bar()
                 .template(
@@ -250,65 +289,16 @@ pub fn transcode(source_paths: &[String], dest_dir: &str, dry_run: bool, format:
         pb.set_message("Transcoding...");
 
         let pb_clone = pb.clone();
-        files_to_process.into_par_iter().for_each(|entry| {
-            let source_meta = modified_time(entry.path());
-            let relative = entry
-                .path()
-                .strip_prefix(&canonical_path)
-                .expect("Not a prefix");
-            let cover = dest_path
-                .join(relative)
-                .with_file_name("cover")
-                .with_extension("jpg");
-            let cover_meta = modified_time(&cover);
-            match (source_meta, cover_meta) {
-                (Some(source_time), Some(target_time)) if source_time > target_time => {
-                    extract_cover(entry.path(), &cover).ok();
-                }
-                (Some(_), None) => {
-                    extract_cover(entry.path(), &cover).ok();
-                }
-                _ => {
-                    // nothing
-                }
-            }
-            let target = target_path(dest_path, relative, format);
-            let target_meta = modified_time(&target);
-            let file_display = relative.to_string_lossy();
-            match (source_meta, target_meta) {
-                (Some(source_time), Some(target_time))
-                    if round_time(source_time) > round_time(target_time) =>
-                {
-                    if dry_run {
-                        pb_clone.set_message(format!("{}", file_display));
-                        pb_clone.inc(1);
-                    } else {
-                        pb_clone.set_message(format!("{}", file_display));
-                        if let Err(e) = transcode_file(entry.path(), &target, format) {
-                            pb_clone
-                                .suspend(|| eprintln!("Error transcoding {}: {}", file_display, e));
-                        }
-                        pb_clone.inc(1);
+        jobs.into_par_iter()
+            .for_each(|(source, target, file_display)| {
+                pb_clone.set_message(file_display.clone());
+                if !dry_run {
+                    if let Err(e) = transcode_file(&source, &target, format) {
+                        pb_clone.suspend(|| eprintln!("Error transcoding {}: {}", file_display, e));
                     }
                 }
-                (Some(_), None) => {
-                    if dry_run {
-                        pb_clone.set_message(format!("{}", file_display));
-                        pb_clone.inc(1);
-                    } else {
-                        pb_clone.set_message(format!("{}", file_display));
-                        if let Err(e) = transcode_file(entry.path(), &target, format) {
-                            pb_clone
-                                .suspend(|| eprintln!("Error transcoding {}: {}", file_display, e));
-                        }
-                        pb_clone.inc(1);
-                    }
-                }
-                _ => {
-                    // nothing
-                }
-            }
-        });
+                pb_clone.inc(1);
+            });
         pb.finish_with_message("Done");
     }
 }
@@ -322,7 +312,7 @@ mod tests {
 
     use super::SOURCE_EXTENSIONS;
     use super::{
-        aac_encoder_args, opus_encoder_args, round_time, target_path, AacBitrateMode,
+        aac_encoder_args, needs_transcode, opus_encoder_args, target_path, AacBitrateMode,
         TranscodeFormat,
     };
 
@@ -365,9 +355,16 @@ mod tests {
     }
 
     #[test]
-    fn round_time_returns_epoch_milliseconds() {
-        let time = SystemTime::UNIX_EPOCH + Duration::from_millis(1234);
-        assert_eq!(round_time(time), 1234);
+    fn needs_transcode_compares_whole_seconds_and_missing_targets() {
+        let base = SystemTime::UNIX_EPOCH + Duration::from_secs(1000);
+        let same_second = SystemTime::UNIX_EPOCH + Duration::from_millis(1_000_999);
+        let next_second = SystemTime::UNIX_EPOCH + Duration::from_secs(1001);
+
+        assert!(needs_transcode(Some(base), None));
+        assert!(!needs_transcode(None, None));
+        assert!(!needs_transcode(Some(same_second), Some(base)));
+        assert!(needs_transcode(Some(next_second), Some(base)));
+        assert!(!needs_transcode(Some(base), Some(next_second)));
     }
 
     #[test]
