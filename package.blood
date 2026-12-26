@@ -1,5 +1,6 @@
 Package {
     name: "loot"
+    version: "2.0.0"
     entry: "loot.main"
     caps: [.Fs, .Env, .Stdio, .Process, .Scheduler, .Clock]
     deps: [

@@ -50,7 +50,7 @@ pub enum Command {
 
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        let cmd = cli.parse_versioned<Command>("loot", "1.15.0", std.os.args()) catch { u => return cli.report(u) }
+        let cmd = cli.parse_versioned<Command>("loot", "2.0.0", std.os.args()) catch { u => return cli.report(u) }
         try {
             match cmd {
                 .Norm(a) => normalize(a)?
