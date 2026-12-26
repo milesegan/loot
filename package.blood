@@ -1,0 +1,9 @@
+Package {
+    name: "loot"
+    entry: "loot.main"
+    caps: [.Fs, .Env, .Stdio, .Process, .Scheduler, .Clock]
+    deps: [
+        Dep { name: "audio_metadata", source: .Git { url: "https://github.com/milesegan/blood-audio-metadata.git", rev: "63d5c65bbbdcd9f090e4fd6abbbb1a031c7809cd" }, caps: [.Fs] }
+        Dep { name: "deunicode", source: .Git { url: "https://github.com/milesegan/blood-deunicode.git", rev: "fc260efbd03ddf3ca631c3d08a0a54803dac0fd1" } }
+    ]
+}

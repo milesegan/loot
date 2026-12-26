@@ -1,0 +1,71 @@
+namespace loot
+
+test "normalize punctuation, slashes and accents" {
+    assert tidy("  Björk: Debut?  ") == "bjork_debut"
+    assert tidy("AC/DC") == "ac_dc"
+    assert tidy("Live\\Demo") == "live_demo"
+    assert tidy("北 京") == "bei_jing"
+}
+
+test "album artist, compilation, disc and track layout" {
+    let tag = audio_metadata.Tag.new(.VorbisComments)
+    tag.push_text(.AlbumArtist, "The Band")
+    tag.push_text(.TrackArtist, "Solo")
+    tag.push_text(.TrackTitle, "A Song")
+    tag.push_text(.AlbumTitle, "Live")
+    tag.push_text(.DiscNumber, "2")
+    tag.push_text(.TrackNumber, "5")
+    assert normalized(tag, "flac") == "band/live/2-05_a_song.flac"
+    tag.push_text(.FlagCompilation, "1")
+    assert normalized(tag, "mp3") == "various/live/2-05_a_song.mp3"
+}
+
+test "missing metadata leaves track under root" {
+    let tag = audio_metadata.Tag.new(.Id3v2)
+    assert normalized(tag, "mp3") == "01_.mp3"
+}
+
+test "invalid cache records are dropped independently" {
+    let tracks = existing(r#"{"tracks":{"a":{"mtime":1},"b":{"mtime":"bad"},"c":{"albumArtist":"Test"}}}"#)?
+    assert tracks.len() == 2
+    assert tracks.get("a")?.mtime == .Some(1)
+    assert tracks.get("c")?.albumArtist == .Some("Test")
+}
+
+test "timestamps compare at whole seconds" {
+    assert seconds(std.time.Timestamp { ns: -1 }) == 0
+    assert seconds(std.time.Timestamp { ns: 1_999_999_999 }) == 1
+}
+
+test "parse short and long options" {
+    let .TranscodeOpus(a) = cli.parse<Command>(["transcode-opus", "-d", "--bitrate", "160", "a", "b", "out"])? else { assert false; return }
+    assert a.dry_run && a.bitrate == .Some(160) && a.paths.len() == 3
+    let .Index(i) = cli.parse<Command>(["index", "--dry-run", "-f", "music"])? else { assert false; return }
+    assert i.dry_run && i.force
+}
+
+test "AAC defaults and afconvert arguments" {
+    let vbr = aac_mode(cli.parse<Aac>(["in", "out"])?)?
+    assert command("in", "out", vbr).args == ["-d", "aac", "-f", "m4af", "-s", "3", "-ue", "vbrq", "63", "-q", "127", "in", "out"]
+    let cbr = aac_mode(cli.parse<Aac>(["--mode", "cbr", "in", "out"])?)?
+    assert command("in", "out", cbr).args == ["-d", "aac", "-f", "m4af", "-s", "0", "-b", "128000", "-q", "127", "in", "out"]
+    let custom = aac_mode(cli.parse<Aac>(["--mode", "cbr", "-b", "320", "in", "out"])?)?
+    assert custom == .Cbr { rate: 320, cover: false }
+}
+
+test "M4A conversion preserves paired fields and publisher grouping" {
+    let tag = audio_metadata.Tag.new(.VorbisComments)
+    tag.set_track(2)
+    tag.set_track_total(7)
+    tag.set_disc(1)
+    tag.set_disc_total(3)
+    tag.set_text(.Publisher, "Publisher")
+    tag.set_text(.FlagCompilation, "yes")
+    tag.set_text(.Work, "Work")
+    let out = m4a_tag(tag, false)
+    assert out.track() == .Some(2) && out.track_total() == .Some(7)
+    assert out.disc() == .Some(1) && out.disc_total() == .Some(3)
+    assert out.text(.FlagCompilation) == .Some("1")
+    assert out.text(.ContentGroup) == .Some("Publisher")
+    assert out.text(.Work) == .Some("Work")
+}

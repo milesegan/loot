@@ -1,0 +1,58 @@
+namespace loot
+
+@derive(cli.Command)
+pub struct Aac {
+    @cli.Command(short: "d", help: "Preview changes")
+    dry_run: bool
+    @cli.Command(default: "vbr", help: "AAC bitrate mode (vbr or cbr)")
+    mode: str
+    @cli.Command(short: "q", help: "True VBR quality, 0-127 (default 63)")
+    quality: Option<u32>
+    @cli.Command(short: "b", help: "CBR bitrate in kbps, 64-320 (default 128)")
+    bitrate: Option<u32>
+    @cli.Command(positional: true, help: "Source directories followed by destination")
+    paths: Vec<str>
+}
+
+priv struct UsageError { message: str }
+
+priv fn aac_mode(a: Aac) -> Encoder fails { UsageError } {
+    if a.mode == "vbr" {
+        if a.bitrate.is_some() { fail UsageError { message: "--bitrate requires --mode cbr" } }
+        let quality = a.quality.unwrap_or(63)
+        if quality > 127 { fail UsageError { message: "--quality must be 0-127" } }
+        return .Vbr(quality)
+    }
+    if a.mode != "cbr" { fail UsageError { message: "--mode must be vbr or cbr" } }
+    if a.quality.is_some() { fail UsageError { message: "--quality requires --mode vbr" } }
+    let rate = a.bitrate.unwrap_or(128)
+    if rate < 64 || rate > 320 { fail UsageError { message: "--bitrate must be 64-320 kbps" } }
+    .Cbr { rate, cover: false }
+}
+
+priv fn copy_tags(src: str, path: str, cover: bool) needs { std.sys.Fs }
+    fails { audio_metadata.Error, std.sys.IoError } {
+    let file = audio_metadata.read_file(src, pictures: cover, properties: false, mode: .Relaxed)?
+    let .Some(tag) = file.primary_tag() else { return }
+    let out = m4a_tag(tag, cover)
+    out.write_file(path)?
+}
+
+priv fn m4a_tag(tag: audio_metadata.Tag, cover: bool) -> audio_metadata.Tag {
+    let out = audio_metadata.Tag.new(.Mp4Ilst)
+    for item in tag.items() {
+        if item.key.name_in(.Mp4Ilst).is_none() || item.key == .FlagCompilation { continue }
+        if item.value is .Binary { .. } { continue }
+        out.push_item(item.clone())
+    }
+    // MP4 stores totals inside trkn and disk, without separate field names.
+    if tag.track_total() is .Some(n) { out.set_track_total(n) }
+    if tag.disc_total() is .Some(n) { out.set_disc_total(n) }
+    // Players that show grouping should display the publisher.
+    if tag.text(.Publisher) is .Some(label) { out.set_text(.ContentGroup, label) }
+    if tag.contains(.FlagCompilation) {
+        out.set_text(.FlagCompilation, if compilation(tag) { "1" } else { "0" })
+    }
+    if cover && !tag.pictures.is_empty() { out.pictures.push(tag.pictures[0].clone()) }
+    out
+}

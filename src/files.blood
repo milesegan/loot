@@ -1,0 +1,154 @@
+namespace loot
+
+priv fn say(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("$s\n")?
+}
+
+priv fn invalid(path: str) -> std.sys.IoError {
+    std.sys.IoError { kind: .Invalid, path: path.clone() }
+}
+
+priv fn directory(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let root = std.sys.Fs.resolve(path)?
+    if std.sys.Fs.stat(root)?.kind != .Dir { fail invalid(path) }
+    root
+}
+
+// A resolved path can retain the caller's spelling on a case-insensitive
+// filesystem. Compare directory identities at each level as well.
+priv fn contains_directory(root: str, path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let id = std.sys.Fs.stat(root)?.file_id()
+    let current = path.clone()
+    while !current.is_empty() {
+        if root == current { return true }
+        if id.is_some() && std.sys.Fs.stat(current)?.file_id() == id { return true }
+        let parent = std.path.parent(current) ?? ""
+        if parent == current { break }
+        current = parent
+    }
+    false
+}
+
+priv fn scan(root: str, extensions: Vec<str>) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let files: Vec<str> = []
+    let dirs: Vec<str> = [""]
+    while dirs.len() > 0 {
+        let rel = dirs.pop() ?? ""
+        for entry in std.sys.Fs.list(std.path.join(root, rel))? {
+            let path = std.path.join(rel, entry.name)
+            if entry.kind == .Dir {
+                dirs.push(path)
+            } else if entry.kind == .File && extensions.contains(std.path.extension(path) ?? "") {
+                files.push(path)
+            }
+        }
+    }
+    files.sort()
+    files
+}
+
+priv fn seconds(stamp: std.time.Timestamp) -> u64 {
+    if stamp.ns < 0 { return 0 }
+    (stamp.ns / 1_000_000_000).to_u64()
+}
+
+// Never write through a symlink in an output tree.
+priv fn ensure_parent(root: str, relative: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent = std.path.parent(relative) ?? ""
+    let current = root.clone()
+    for part in parent.split("/") {
+        if part == "" || part == "." { continue }
+        if part == ".." { fail invalid(relative) }
+        current = std.path.join(current, part)
+        if !std.sys.Fs.exists(current)? { std.sys.Fs.make_dir_all(current)? }
+        if std.sys.Fs.stat(current)?.kind != .Dir { fail invalid(current) }
+    }
+}
+
+priv fn read_audio(path: str, relaxed: bool) -> audio_metadata.AudioFile
+    needs { std.sys.Fs } fails { audio_metadata.Error, std.sys.IoError } {
+    audio_metadata.read_file(path, pictures: false, properties: !relaxed,
+        mode: if relaxed { .Relaxed } else { .BestAttempt })?
+}
+
+priv fn tidy(text: str) -> str {
+    let ascii = std.text.ascii_lower_str(deunicode.deunicode_with_tofu(text.trim(), "_"))
+    let result = ""
+    let space = false
+    for c in ascii.chars() {
+        if "\"&,;.'(){}|:*!?#><-".contains(std.text.from_scalar(c)) { continue }
+        if c == '/' || c == '\\' || c == ' ' || c == '~' {
+            if !space { result.push("_") }
+            space = true
+        } else {
+            result.push_scalar(c)
+            space = false
+        }
+    }
+    result
+}
+
+priv fn field_text(tag: audio_metadata.Tag, key: audio_metadata.Key) -> Option<str> {
+    tag.text(key).map { move value => value.to_owned() }
+}
+
+priv fn compilation(tag: audio_metadata.Tag) -> bool {
+    let flag = std.text.ascii_lower_str(field_text(tag, .FlagCompilation).unwrap_or("").trim())
+    flag == "1" || flag == "true" || flag == "yes"
+}
+
+priv fn normalized(tag: audio_metadata.Tag, ext: str) -> str {
+    let artist = tidy(field_text(tag, .AlbumArtist).unwrap_or(tag.artist().map { move v => v.to_owned() }.unwrap_or("")))
+    if compilation(tag) {
+        artist = "various"
+    } else if artist.starts_with("the_") {
+        artist = artist[4..artist.len()].clone()
+    }
+    let album = tidy(tag.album().map { move v => v.to_owned() }.unwrap_or(""))
+    let title = tidy(tag.title().map { move v => v.to_owned() }.unwrap_or(""))
+    let disc = if tag.disc() is .Some(d) { "$d-" } else { "" }
+    let n = tag.track().unwrap_or(1)
+    let track = if n < 10 { "0$n" } else { "$n" }
+    std.path.join(std.path.join(artist, album), "$disc${track}_$title.$ext")
+}
+
+priv fn normalize(args: Norm) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let root = directory(args.path)?
+    say("processing $root")?
+    for rel in scan(root, ["flac", "opus", "m4a", "mp3"])? {
+        let src = std.path.join(root, rel)
+        let audio = read_audio(src, true) catch { _ => {
+            std.sys.Stdio.eprintln("Error reading tag: $src")
+            continue
+        } }
+        let .Some(tag) = audio.primary_tag() else {
+            std.sys.Stdio.eprintln("No tag: $src")
+            continue
+        }
+        let name = normalized(tag, std.path.extension(rel) ?? "")
+        if rel == name { continue }
+        let dest = std.path.join(root, name)
+        if std.sys.Fs.exists(dest)? {
+            // A case-only rename on macOS may resolve to the source itself.
+            let id = std.sys.Fs.stat(src)?.file_id()
+            if id.is_none() || std.sys.Fs.stat(dest)?.file_id() != id || !std.text.eq_ignore_ascii_case(rel, name) {
+                std.sys.Stdio.eprintln("Skipping $rel, target exists: $name")
+                continue
+            }
+        }
+        say("$rel -> $name")?
+        if !args.dry_run {
+            ensure_parent(root, name)?
+            std.sys.Fs.rename(src, dest)?
+        }
+    }
+}
+
+priv fn progress(label: str, done: u64, total: u64) needs { std.sys.Stdio } {
+    if total == 0 || !std.sys.Stdio.is_tty(2) { return }
+    let filled = done * 30 / total
+    let bar = "##############################"
+    let rest = "                              "
+    let end = if done == total { "\n" } else { "" }
+    std.sys.Stdio.write_err_bytes("\r$label [${bar[0..filled]}${rest[filled..30]}] $done/$total$end") ?? ()
+}

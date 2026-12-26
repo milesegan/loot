@@ -2,19 +2,27 @@
 
 A CLI tool for managing local music libraries: normalizing file and directory names, pruning orphaned outputs, building metadata indexes, and transcoding between audio formats.
 
-## Requirements
+## Build
 
-- **Rust** toolchain (edition 2024) to build from source
-- **`ffmpeg`** for MP3, Opus, FLAC, and album cover art extraction
-- **macOS `afconvert`** for AAC transcoding (`transcode-aac` and `transcode-aac-cbr`)
-
-## Installation
+Use [Blood 0.0.23](https://github.com/anomalyco/blood/releases/tag/v0.0.23).
+Transcoding requires FFmpeg on PATH with libopus and MP3 support.
+AAC output also requires macOS `afconvert`.
 
 ```sh
-cargo install --path .
+blood pkg fetch
+blood build -o ./loot
+./loot --help
 ```
 
+The examples assume the resulting binary is on PATH.
+
 ## Subcommands
+
+Use existing, separate source and destination directories. The scanner skips
+symbolic links and matches lowercase extensions. Normalization skips occupied
+targets. When sources share a relative stem, transcoding uses the newest file.
+Preview changes with `--dry-run` before syncing a destination, since transcoding
+also prunes orphaned files.
 
 ### `norm`
 
@@ -99,7 +107,7 @@ loot index ~/Music/Library
 All transcode commands share the same workflow:
 
 - Process source files with `.flac`, `.opus`, and Apple Lossless `.m4a` extensions.
-- Run `prune` on `<destination>` first, removing orphaned outputs with no matching source.
+- Prune orphaned outputs only after all audio encodes succeed.
 - Skip files whose destination exists and matches or is newer at **whole-second** mtime precision.
 - Encode to a sibling temporary file, apply metadata and the source file's mtime, and atomically rename into place — existing outputs remain intact on failure or interruption.
 - Extract one `cover.jpg` per album folder (trying tracks newest-first until one succeeds; skipped under `--dry-run`).
@@ -112,37 +120,34 @@ Shared flags and arguments:
 
 #### `transcode-aac`
 
-Transcode audio files to AAC (`.m4a`) via `afconvert` without embedding cover art in individual tracks (`cover.jpg` is still extracted per album). Tags are copied with `lofty`.
+Encode M4A with macOS `afconvert`. The default is true VBR at quality 63.
+Use `-q` or `--quality` for VBR (0–127), or `--mode cbr` with an optional
+`-b` or `--bitrate` in kbps (64–320, default 128). Artwork stays in `cover.jpg`.
 
 ```sh
-loot transcode-aac [--dry-run] [--mode <vbr|cbr>] [--quality <0-127>] [--bitrate <KBPS>] <source>... <destination>
-```
-
-- `--mode`: Rate-control mode, `vbr` (true VBR) or `cbr` (default: `vbr`).
-- `-q, --quality`: True VBR quality, `0`-`127` (`vbr` only; default: `63`, roughly 128 kbps stereo). `afconvert` uses 15 steps: `0, 9, 18, 27, 36, 45, 54, 63, 73, 82, 91, 100, 109, 118, 127`.
-- `-b, --bitrate`: CBR bitrate in kbps, `64`-`320` (`cbr` only; default: `128`).
-
-```sh
-loot transcode-aac ~/Music/Originals ~/Music/AAC
+loot transcode-aac --dry-run ~/Music/Originals ~/Music/AAC
 loot transcode-aac --quality 91 ~/Music/Originals ~/Music/AAC
-loot transcode-aac --mode cbr --bitrate 256 ~/Music/Originals ~/Music/AAC
+loot transcode-aac --mode cbr --bitrate 192 ~/Music/Originals ~/Music/AAC
 ```
 
 #### `transcode-aac-cbr`
 
-Transcode audio files to 256 kbps CBR AAC (`.m4a`) via `afconvert`, embedding cover art into each track in addition to extracting `cover.jpg`.
+Encode M4A at a fixed 256 kbps and embed the first picture from each source
+track when available. This also produces the album's separate `cover.jpg`.
 
 ```sh
 loot transcode-aac-cbr [--dry-run] <source>... <destination>
 ```
 
-```sh
-loot transcode-aac-cbr ~/Music/Originals ~/Music/AAC
-```
+Both AAC commands copy supported fields from the primary tag, including
+compilation, work, and track and disc totals. Publisher overrides grouping.
+The source files are unchanged. If encoding or tagging fails, the existing
+output file stays intact. Use separate destination directories for different
+settings because the freshness check only compares modification times.
 
 #### `transcode-mp3`
 
-Transcode audio files to VBR MP3 (`-q:a 5`, ID3v2.3) via `ffmpeg`, copying metadata and dropping embedded cover video streams (`-map -0:1`).
+Transcode audio files to VBR MP3 (`-q:a 5`, ID3v2.3) via `ffmpeg`, copying metadata and selecting the first audio stream.
 
 ```sh
 loot transcode-mp3 [--dry-run] <source>... <destination>
@@ -169,7 +174,7 @@ loot transcode-opus --bitrate 160 ~/Music/Originals ~/Music/Opus
 
 #### `transcode-flac`
 
-Transcode audio files to FLAC via `ffmpeg`, copying metadata and dropping embedded cover video streams (`-map -0:1`).
+Transcode audio files to FLAC via `ffmpeg`, copying metadata and selecting the first audio stream.
 
 ```sh
 loot transcode-flac [--dry-run] <source>... <destination>
@@ -181,11 +186,16 @@ loot transcode-flac ~/Music/Originals ~/Music/FLAC
 
 ## Development
 
-All Rust, Clippy (`clippy::all`), and unused-dependency warnings are denied via `[lints]` in `Cargo.toml`.
-
 ```sh
-cargo fmt --check
-cargo clippy --all-targets
-cargo build --release
-cargo test
+blood test
+blood check
+blood lint
+blood build -o ./loot
+python3 tests/integration.py ./loot
 ```
+
+The integration test creates temporary silent audio and artwork using FFmpeg.
+On macOS it also checks AAC output with `afconvert` and `ffprobe`.
+The lockfile pins [audio_metadata](https://github.com/milesegan/blood-audio-metadata)
+for reading and writing tags and [deunicode](https://github.com/milesegan/blood-deunicode)
+for filename transliteration.

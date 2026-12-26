@@ -1,0 +1,258 @@
+namespace loot
+
+priv struct Source {
+    path: str
+    stem: str
+    modified: std.time.Timestamp
+}
+
+priv struct Job {
+    source: Source
+    output: str
+}
+
+priv fn stale(path: str, source: Source) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? { return true }
+    let info = std.sys.Fs.stat(path)?
+    if info.kind != .File { fail invalid(path) }
+    seconds(source.modified) > seconds(info.modified)
+}
+
+@derive(Copy, Eq)
+priv enum Encoder {
+    Prune
+    Cover
+    Mp3
+    Flac
+    Opus { rate: Option<u32> }
+    Vbr { quality: u32 }
+    Cbr { rate: u32, cover: bool }
+}
+
+priv fn command(src: str, path: str, encoder: Encoder) -> std.sys.Command {
+    if encoder is .Vbr { .. } | .Cbr { .. } {
+        let cmd = std.sys.command("afconvert")
+        cmd.args = ["-d", "aac", "-f", "m4af"]
+        let args: Vec<str> = match encoder {
+            .Vbr(q) => ["-s", "3", "-ue", "vbrq", "$q"]
+            .Cbr { rate: k, .. } => ["-s", "0", "-b", "${k * 1000}"]
+            _ => []
+        }
+        for arg in args { cmd.args.push(arg.clone()) }
+        cmd.args.push("-q")
+        cmd.args.push("127")
+        cmd.args.push(src.clone())
+        cmd.args.push(path.clone())
+        return cmd
+    }
+    let cmd = std.sys.command("ffmpeg")
+    cmd.args = ["-nostdin", "-y", "-loglevel", "error", "-i", src.clone()]
+    let options: Vec<str> = match encoder {
+        .Cover => ["-an", "-frames:v", "1", "-c:v", "mjpeg", "-f", "image2", "-update", "1"]
+        .Mp3 => ["-map_metadata", "0", "-id3v2_version", "3", "-map", "0:a:0", "-q:a", "5", "-f", "mp3"]
+        .Flac => ["-map_metadata", "0", "-map", "0:a:0", "-c:a", "flac", "-f", "flac"]
+        _ => ["-c:a", "libopus", "-map", "0:a:0", "-f", "opus"]
+    }
+    for arg in options { cmd.args.push(arg.clone()) }
+    if encoder is .Opus(.Some(k)) {
+        cmd.args.push("-b:a")
+        cmd.args.push("${k}k")
+    }
+    cmd.args.push(path.clone())
+    cmd
+}
+
+priv fn encode(src: Source, dest: str, encoder: Encoder) -> bool
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, audio_metadata.Error } {
+    let tmp = std.sys.AtomicFile.create(dest, 0o644)?
+    let path = tmp.temp_path().to_str_lossy()
+    let cmd = command(src.path, path, encoder)
+    let success = try {
+        let output = std.sys.Process.run_status(cmd)?
+        let ok = output.status == .Code(0) && std.sys.Fs.stat(path)?.len > 0
+        if !ok && encoder != .Cover {
+            std.sys.Stdio.eprintln("${cmd.program}: ${output.stderr.trim()}")
+        }
+        if ok && encoder != .Cover {
+            if encoder is .Vbr { .. } | .Cbr { .. } {
+                copy_tags(src.path, path, encoder is .Cbr { cover: true, .. })?
+            }
+            std.sys.Fs.set_times(path, .Omit, .At(src.modified))?
+        }
+        ok
+    } catch { e => {
+        std.sys.AtomicFile.abort(move tmp)
+        fail e
+    } }
+    if !success {
+        std.sys.AtomicFile.abort(move tmp)
+        return false
+    }
+    std.sys.AtomicFile.commit(move tmp)?
+    true
+}
+
+priv fn process(jobs: Vec<Job>, encoder: Encoder) -> bool
+    needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Fs, std.sys.Process } {
+    let failed = false
+    let start: u64 = 0
+    while start < jobs.len() {
+        let n = if jobs.len() - start > 8 { 8u64 } else { jobs.len() - start }
+        let done = std.tasks.for_n_bounded(n, 4) { i =>
+            let job = jobs[start + i]
+            encode(job.source, job.output, encoder) catch {
+                std.sys.IoError { kind, path } => {
+                    std.sys.Stdio.eprintln("$path ($kind)")
+                    false
+                }
+                e => {
+                    std.sys.Stdio.eprintln("Cannot write metadata for ${job.source.path}: $e")
+                    false
+                }
+            }
+        }
+        for i in 0..n {
+            if !done[i] {
+                std.sys.Stdio.eprintln("Error transcoding ${jobs[start + i].source.path}")
+                failed = true
+            }
+        }
+        start += n
+        progress("Transcoding", start, jobs.len())
+    }
+    !failed
+}
+
+// The scan skips symlinks. Check the filesystem before deleting so a
+// linked source or a case-insensitive match can still protect an output.
+priv fn has_counterpart(roots: Vec<str>, rel: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    for root in roots {
+        for ext in ["flac", "opus", "m4a"] {
+            let name = std.path.with_extension(rel, ext) ?? ""
+            if name == "" { fail invalid(rel) }
+            if std.sys.Fs.exists(std.path.join(root, name))? { return true }
+        }
+    }
+    false
+}
+
+// Probe an existing name on the destination volume without writing during
+// previews. For an empty mount point use an uncommitted temporary file.
+priv fn case_alias(path: str) -> Option<bool> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let name = std.path.file_name(path) ?? ""
+    let alt = if std.text.lower(name) == name { std.text.upper(name) } else { std.text.lower(name) }
+    if alt == name { return .None }
+    let other = std.path.join(std.path.parent(path) ?? "", alt)
+    if !std.sys.Fs.exists(other)? { return .Some(false) }
+    let id = std.sys.Fs.stat(path)?.file_id()
+    .Some(id.is_some() && id == std.sys.Fs.stat(other)?.file_id())
+}
+
+priv fn folds_case(dest: str, dry: bool) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let volume = std.sys.Fs.stat(dest)?.dev
+    let current = dest.clone()
+    while !current.is_empty() {
+        let parent = std.path.parent(current) ?? ""
+        if parent == "" || parent == current || std.sys.Fs.stat(parent)?.dev != volume { break }
+        if case_alias(current)? is .Some(folds) { return folds }
+        current = parent
+    }
+    if dry { return false }
+    let probe = std.sys.AtomicFile.create(std.path.join(dest, "loot-case"), 0o600)?
+    defer std.sys.AtomicFile.abort(move probe)
+    case_alias(probe.temp_path().to_str_lossy())?.unwrap_or(false)
+}
+
+priv fn sync(paths: Vec<str>, dry: bool, encoder: Encoder) -> u8
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, std.sys.Env } fails { std.sys.IoError } {
+    if paths.len() < 2 {
+        std.sys.Stdio.eprintln("Expected one or more sources and a destination")
+        return 2
+    }
+    if !dry && (encoder is .Vbr { .. } | .Cbr { .. }) && std.sys.which("afconvert", .BinaryOnly).is_none() {
+        std.sys.Stdio.eprintln("AAC output requires macOS afconvert on PATH")
+        return 1
+    }
+    if !dry && encoder != .Prune && std.sys.which("ffmpeg", .AllowScripts).is_none() {
+        std.sys.Stdio.eprintln("Transcoding requires ffmpeg on PATH")
+        return 1
+    }
+    let dest = directory(paths[paths.len() - 1])?
+    let roots: Vec<str> = []
+    let sources: Map<str, Source> = Map.new()
+    let covers: Map<str, Vec<Source>> = Map.new()
+    for i in 0..paths.len() - 1 {
+        let root = directory(paths[i])?
+        if contains_directory(root, dest)? || contains_directory(dest, root)? {
+            fail invalid("Source and destination must be separate trees")
+        }
+        roots.push(root.clone())
+        say("processing $root")?
+    }
+    let fold = folds_case(dest, dry)?
+    for root in roots {
+        for rel in scan(root, ["flac", "opus", "m4a"])? {
+            let path = std.path.join(root, rel)
+            let stem = std.path.with_extension(rel, "") ?? rel.clone()
+            let key = if fold { std.text.lower(stem) } else { stem.clone() }
+            let source = Source { path: path.clone(), stem, modified: std.sys.Fs.stat(path)?.modified }
+            if encoder != .Prune {
+                covers.push_entry(std.path.parent(key) ?? "", source.clone())
+            }
+            if sources.get_view(key) is .Some(prev) && prev.modified.ns >= source.modified.ns { continue }
+            sources.insert(key, source)
+        }
+    }
+
+    if encoder != .Prune && !transcode(sources, covers, dest, dry, encoder)? { return 1 }
+
+    // A failed sync must leave unrelated outputs intact.
+    for rel in scan(dest, ["mp3", "flac", "opus", "m4a"])? {
+        let stem = std.path.with_extension(rel, "") ?? rel.clone()
+        if sources.contains(if fold { std.text.lower(stem) } else { stem }) { continue }
+        if has_counterpart(roots, rel)? { continue }
+        let path = std.path.join(dest, rel)
+        say("Remove $path")?
+        if !dry { std.sys.Fs.remove(path)? }
+    }
+    0
+}
+
+priv fn transcode(sources: Map<str, Source>, covers: Map<str, Vec<Source>>, dest: str, dry: bool, encoder: Encoder) -> bool
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let format = match encoder {
+        .Prune | .Cover => return true
+        .Vbr { .. } | .Cbr { .. } => "m4a"
+        .Flac => "flac"
+        .Mp3 => "mp3"
+        .Opus { .. } => "opus"
+    }
+
+    let jobs: Vec<Job> = []
+    for key in sources.keys_view() {
+        let .Some(src) = sources.get_cloned(key) else { continue }
+        let rel = "${src.stem}.$format"
+        let output = std.path.join(dest, rel)
+        if !stale(output, src)? { continue }
+        if dry { say("Would transcode ${src.path} -> $output")? }
+        else {
+            ensure_parent(dest, rel)?
+            jobs.push(Job { source: src.clone(), output })
+        }
+    }
+    if dry { return true }
+    for key in covers.keys_view() {
+        let candidates = covers.get_cloned(key) ?? []
+        candidates.sort_by_key { s => s.modified.ns }
+        candidates.reverse()
+        let rel = std.path.join(std.path.parent(candidates[0].stem) ?? "", "cover.jpg")
+        let output = std.path.join(dest, rel)
+        if !stale(output, candidates[0])? { continue }
+        ensure_parent(dest, rel)?
+        for src in candidates {
+            if encode(src, output, .Cover) ?? false { break }
+        }
+    }
+    say("Transcoding ${jobs.len()} files")?
+    process(jobs, encoder)
+}

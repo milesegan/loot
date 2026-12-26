@@ -1,0 +1,77 @@
+namespace loot
+
+@derive(cli.Command)
+pub struct Norm {
+    @cli.Command(short: "d", help: "Preview changes")
+    dry_run: bool
+    @cli.Command(positional: true)
+    path: str
+}
+
+@derive(cli.Command)
+pub struct Index {
+    @cli.Command(short: "d", help: "Preview changes")
+    dry_run: bool
+    @cli.Command(short: "f", help: "Ignore existing index")
+    force: bool
+    @cli.Command(positional: true)
+    path: str
+}
+
+@derive(cli.Command)
+pub struct Paths {
+    @cli.Command(short: "d", help: "Preview changes")
+    dry_run: bool
+    @cli.Command(positional: true, help: "Source directories followed by destination")
+    paths: Vec<str>
+}
+
+@derive(cli.Command)
+pub struct Opus {
+    @cli.Command(short: "d", help: "Preview changes")
+    dry_run: bool
+    @cli.Command(short: "b", help: "Target bitrate in kbps")
+    bitrate: Option<u32>
+    @cli.Command(positional: true, help: "Source directories followed by destination")
+    paths: Vec<str>
+}
+
+@derive(cli.Command)
+pub enum Command {
+    Norm(Norm)
+    Index(Index)
+    Prune(Paths)
+    TranscodeAac(Aac)
+    TranscodeAacCbr(Paths)
+    TranscodeMp3(Paths)
+    TranscodeFlac(Paths)
+    TranscodeOpus(Opus)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let cmd = cli.parse_versioned<Command>("loot", "1.15.0", std.os.args()) catch { u => return cli.report(u) }
+        try {
+            match cmd {
+                .Norm(a) => normalize(a)?
+                .Index(a) => index(a)?
+                .Prune(a) => return sync(a.paths, a.dry_run, .Prune)?
+                .TranscodeAac(a) => return sync(a.paths, a.dry_run, aac_mode(a)?)?
+                .TranscodeAacCbr(a) => return sync(a.paths, a.dry_run, .Cbr { rate: 256, cover: true })?
+                .TranscodeMp3(a) => return sync(a.paths, a.dry_run, .Mp3)?
+                .TranscodeFlac(a) => return sync(a.paths, a.dry_run, .Flac)?
+                .TranscodeOpus(a) => return sync(a.paths, a.dry_run, .Opus(a.bitrate))?
+            }
+            0
+        } catch {
+            UsageError { message } => {
+                std.sys.Stdio.eprintln("loot: $message")
+                2
+            }
+            std.sys.IoError { kind, path } => {
+                std.sys.Stdio.eprintln("loot: $path ($kind)")
+                1
+            }
+        }
+    }
+}

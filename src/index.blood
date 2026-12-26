@@ -1,0 +1,153 @@
+namespace loot
+
+@derive(std.Json)
+priv struct Track {
+    compilation: bool = false
+    @std.Json(omit_empty)
+    mtime: Option<u64> = .None
+    @std.Json(omit_empty)
+    size: Option<u64> = .None
+    @std.Json(omit_empty)
+    duration: Option<u64> = .None
+    @std.Json(omit_empty)
+    bitrate: Option<u32> = .None
+    @std.Json(omit_empty)
+    album: Option<str> = .None
+    @std.Json(omit_empty)
+    artist: Option<str> = .None
+    @std.Json(omit_empty)
+    title: Option<str> = .None
+    @std.Json(omit_empty)
+    albumArtist: Option<str> = .None
+    @std.Json(omit_empty)
+    composer: Option<str> = .None
+    @std.Json(omit_empty)
+    genre: Option<str> = .None
+    @std.Json(omit_empty)
+    year: Option<u32> = .None
+    @std.Json(omit_empty)
+    trackNumber: Option<u32> = .None
+    @std.Json(omit_empty)
+    trackNumberTotal: Option<u32> = .None
+    @std.Json(omit_empty)
+    diskNumber: Option<u32> = .None
+    @std.Json(omit_empty)
+    diskNumberTotal: Option<u32> = .None
+    @std.Json(omit_empty)
+    performer: Option<str> = .None
+    @std.Json(omit_empty)
+    work: Option<str> = .None
+    @std.Json(omit_empty)
+    grouping: Option<str> = .None
+    @std.Json(omit_empty)
+    label: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct Library {
+    version: u32 = 1
+    tracks: Map<str, Track>
+}
+
+// Invalid entries are cache misses. Keep valid siblings.
+priv fn decode_track(cursor: std.json.Cursor) -> Option<Track> {
+    let t = cursor.decode<Track>() catch { std.json.Bad { .. } => return .None }
+    .Some(t)
+}
+
+priv fn existing(text: str) -> Map<str, Track> fails { std.json.Bad } {
+    let tracks: Map<str, Track> = Map.new()
+    let cursor = std.json.Cursor.new(text).field("tracks")?
+    while cursor.next_field()? is .Some(field) {
+        let .Some(track) = decode_track(field.value) else { continue }
+        tracks.insert(field.key_str()?, track)
+    }
+    tracks
+}
+
+priv fn extract(path: str, info: std.sys.Stat) -> Track needs { std.sys.Fs } fails { audio_metadata.Error, std.sys.IoError } {
+    let file = read_audio(path, false)?
+    let duration = file.properties.duration_ms() / 1000
+    let t = Track {
+        mtime: .Some(seconds(info.modified))
+        size: .Some(info.len)
+        bitrate: file.properties.overall_bitrate
+    }
+    if duration > 0 { t.duration = .Some(duration) }
+    if file.primary_tag() is .Some(tag) {
+        t.compilation = compilation(tag)
+        t.album = .Some(tag.album().map { move v => v.to_owned() }.unwrap_or(""))
+        t.artist = .Some(tag.artist().map { move v => v.to_owned() }.unwrap_or(""))
+        t.title = tag.title().map { move v => v.to_owned() }
+        t.albumArtist = field_text(tag, .AlbumArtist)
+        t.composer = field_text(tag, .Composer)
+        t.genre = tag.genre().map { move v => v.to_owned() }
+        if tag.year() is .Some(y) { t.year = .Some(y.to_u32()) }
+        t.trackNumber = tag.track()
+        t.trackNumberTotal = tag.track_total()
+        t.diskNumber = tag.disc()
+        t.diskNumberTotal = tag.disc_total()
+        t.performer = field_text(tag, .Performer)
+        t.work = field_text(tag, .Work)
+        t.grouping = field_text(tag, .ContentGroup)
+        t.label = field_text(tag, .Label)
+    }
+    t
+}
+
+priv fn index(args: Index) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let root = directory(args.path)?
+    let path = std.path.join(root, "index.json")
+    say("Scanning directory: $root")?
+    let old: Map<str, Track> = Map.new()
+    if !args.force && std.sys.Fs.exists(path)? {
+        old = existing(std.sys.Fs.read_text(path) ?? "") catch { _ => {
+            std.sys.Stdio.eprintln("Cannot read $path, rebuilding")
+            Map.new()
+        } }
+    }
+    let files = scan(root, ["mp3", "flac", "wav", "m4a", "aac", "ogg", "opus", "wv", "ape"])?
+    let tracks: Map<str, Track> = Map.new()
+    let pending: Vec<(str, std.sys.Stat)> = []
+    for rel in files {
+        let info = std.sys.Fs.stat(std.path.join(root, rel))?
+        if old.get_view(rel) is .Some(t) && t.mtime == .Some(seconds(info.modified)) { continue }
+        pending.push((rel.clone(), info))
+    }
+    let changed = pending.len()
+    let start: u64 = 0
+    while start < changed {
+        let n = if changed - start > 32 { 32u64 } else { changed - start }
+        let batch = std.tasks.for_n_bounded<Option<Track>>(n, 4) { i =>
+            let (rel, info) = pending[start + i]
+            let t = extract(std.path.join(root, rel), info) catch { _ => {
+                std.sys.Stdio.eprintln("Cannot read metadata: $rel")
+                return .None
+            } }
+            .Some(t)
+        }
+        for i in 0..n {
+            let (rel, _) = pending[start + i]
+            if batch[i] is .Some(t) {
+                old.insert(rel.clone(), t.clone())
+            } else {
+                // A changed file that no longer parses must not retain stale tags.
+                let _ = old.remove(rel)
+            }
+        }
+        start += n
+        progress("Indexing", start, changed)
+    }
+    // Insertion order determines JSON key order, independent of job order.
+    for rel in files {
+        if old.remove(rel) is .Some(t) { tracks.insert(rel.clone(), t.clone()) }
+    }
+    say("Files to process: $changed, removed: ${old.len()}, tracks: ${tracks.len()}")?
+    if args.dry_run {
+        say("Would write index to: $path")?
+    } else {
+        let json = std.json.encode_pretty(Library { tracks })
+        std.sys.Fs.write_atomic(path, json)?
+        say("Index written to: $path")?
+    }
+}

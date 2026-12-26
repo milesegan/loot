@@ -1,0 +1,19 @@
+Lock {
+  deps: [
+    LockedDep {
+      name: "audio_metadata"
+      url: "https://github.com/milesegan/blood-audio-metadata.git"
+      version: "0.2.0"
+      commit: "63d5c65bbbdcd9f090e4fd6abbbb1a031c7809cd"
+      hash: "blake3:00c108ad5346e10dcefce26e8726c42eeec46d129d6b6e468398039f5cbf0ddf"
+      caps: [.Fs]
+    }
+    LockedDep {
+      name: "deunicode"
+      url: "https://github.com/milesegan/blood-deunicode.git"
+      version: "0.1.0"
+      commit: "fc260efbd03ddf3ca631c3d08a0a54803dac0fd1"
+      hash: "blake3:503ca3a13af5352151a88df1b4cf2c3ba35ad3883c7e0643ada708a04a7f9ab4"
+    }
+  ]
+}

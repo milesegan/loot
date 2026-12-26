@@ -2,19 +2,29 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, blood]
   pull_request:
 
 jobs:
   check:
-    runs-on: macos-latest
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-      - run: cargo fmt --check
-      - run: cargo clippy --all-targets
-      - run: cargo build
-      - run: cargo build --release
-      - run: cargo test
+      - name: Install Blood 0.0.23 and FFmpeg
+        run: |
+          archive=blood-0.0.23-macos-arm64.tar.gz
+          url=https://github.com/anomalyco/blood/releases/download/v0.0.23
+          cd "$RUNNER_TEMP"
+          curl -fsSLO "$url/$archive"
+          curl -fsSLO "$url/SHA256SUMS.txt"
+          grep "  $archive$" SHA256SUMS.txt | shasum -a 256 -c -
+          mkdir toolchain
+          tar -xzf "$archive" -C toolchain
+          echo "$RUNNER_TEMP/toolchain" >> "$GITHUB_PATH"
+          brew list ffmpeg >/dev/null 2>&1 || brew install ffmpeg
+      - run: blood pkg fetch
+      - run: blood test
+      - run: blood check
+      - run: blood lint
+      - run: blood build -o ./loot
+      - run: python3 tests/integration.py ./loot
